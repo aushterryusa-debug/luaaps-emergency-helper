@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-HK">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>嶺南大學香港同學會小學｜臨時校務與簡單回條板</title>
+  <meta name="description" content="嶺南大學香港同學會小學 eClass 停機應變臨時校務與簡單回條板（零姓名、零電話、免密碼即睇）。">
+  <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32x32.png">
+  <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="screen-only">
+    <!-- 永久鎖定防騙聲明：寫死於網頁原始碼，校務處管理頁無法修改或移除 -->
+    <div class="anti-scam-banner" role="alert">
+      <div class="container anti-scam-inner">
+        <span class="anti-scam-tag" aria-hidden="true">防騙</span>
+        <p class="anti-scam-text">
+          防騙聲明：本頁只供 eClass 停機期間臨時查閱校務及點算簡單回條，絕不收費、絕不索取姓名電話電郵或個人密碼、絕不附外部收款連結。校務處查詢電話：<a class="anti-scam-phone" href="tel:27768453">2776 8453</a>
+        </p>
+      </div>
+    </div>
+
+    <!-- 示範版標示橫幅：校方正式審批啟用前保持顯示，可於校務處設定關閉 -->
+    <div id="demo-attribution-banner" class="demo-attribution-banner">
+      <div class="container">
+        <p class="demo-attribution-text">
+          家長義工設計示範版（內為模擬資料，僅供嶺小校方及家教會審閱試用，非現時學校正式網頁）
+        </p>
+      </div>
+    </div>
+
+    <!-- 學校頂部標頭 -->
+    <header class="school-header">
+      <div class="container school-header-inner">
+        <div class="school-brand">
+          <div class="school-logo-wrap">
+            <img
+              id="school-logo-img"
+              class="school-logo-img"
+              src="./assets/luaaps-logo.svg"
+              alt="嶺南大學香港同學會小學 校徽"
+            >
+            <div id="school-logo-fallback" class="school-logo-crest" hidden aria-hidden="true">嶺小</div>
+          </div>
+          <div class="school-titles">
+            <h1 class="school-name-zh">嶺南大學香港同學會小學</h1>
+            <p class="school-name-en">Lingnan University Alumni Association (HK) Primary School</p>
+            <p class="school-subtitle">eClass 停機應變・臨時校務與簡單回條板</p>
+          </div>
+        </div>
+        <div class="header-meta">
+          <span id="header-stage-pill" class="stage-pill">載入中…</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- 可摺疊：1 分鐘校方試撳導覽（僅於示範版標示開啟時顯示） -->
+    <section id="demo-guide-strip" class="demo-guide-wrap" aria-label="1 分鐘校方試撳導覽">
+      <div class="container">
+        <details id="demo-guide-details" class="demo-guide" open>
+          <summary class="demo-guide-summary">
+            <span class="demo-guide-title">1 分鐘校方試撳導覽</span>
+            <span class="demo-guide-hint">一撳切換三個畫面・點擊收合</span>
+          </summary>
+          <div class="demo-guide-body">
+            <div class="demo-quick-actions" role="group" aria-label="快速切換示範畫面">
+              <button type="button" class="btn btn-demo-jump" data-demo-view="parent">1. 家長主頁</button>
+              <button type="button" class="btn btn-demo-jump" data-demo-view="teacher">2. 老師純睇點算頁</button>
+              <button type="button" class="btn btn-demo-jump" data-demo-view="admin">3. 校務處 3 格發佈頁</button>
+            </div>
+            <div class="demo-codes-row">
+              <span class="demo-code-chip">2B 示範班碼：<strong id="demo-code-2b">M7K4</strong></span>
+              <span class="demo-code-chip">老師純睇碼：<strong id="demo-code-teacher">LUAAPS-VIEW</strong></span>
+              <span class="demo-code-chip">校務處發佈碼：<strong id="demo-code-admin">LUAAPS-ADMIN-2026</strong></span>
+            </div>
+            <div class="demo-footer-row">
+              <p class="demo-storage-line">
+                儲存模式：<strong id="demo-storage-label">讀取中…</strong>
+              </p>
+              <button type="button" id="btn-reset-demo" class="btn btn-outline btn-sm">還原模擬示範數據</button>
+            </div>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- 三畫面主導覽列 -->
+    <nav class="main-nav" aria-label="主要畫面切換">
+      <div class="container main-nav-inner">
+        <button type="button" class="nav-tab is-active" data-nav-view="parent" aria-controls="view-parent" aria-current="page">
+          家長主頁
+        </button>
+        <button type="button" class="nav-tab" data-nav-view="teacher" aria-controls="view-teacher">
+          老師純睇點算
+        </button>
+        <button type="button" class="nav-tab" data-nav-view="admin" aria-controls="view-admin">
+          校務處發佈
+        </button>
+      </div>
+    </nav>
+
+    <!-- 全局即時回饋訊息 -->
+    <div class="container">
+      <div id="app-toast" class="app-toast" role="status" aria-live="polite" hidden></div>
+    </div>
+
+    <main class="container app-main">
+      <!-- =========================================================
+           畫面 1：家長單一主頁（免登入即睇、頁內直接簽回條）
+           ========================================================= -->
+      <section id="view-parent" class="view-section" aria-label="家長單一主頁">
+        <div id="parent-stage1-banner" class="info-banner info-banner-calm" hidden>
+          <strong>現正啟用第一階段（純睇定心板）：</strong>所有返放學時間、衣著安排及校務通告均免密碼直接查閱；網上簽署回條功能現時關閉。
+        </div>
+
+        <!-- 返放學時間及衣著板 -->
+        <article class="card" aria-labelledby="schedule-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="schedule-heading" class="card-title">返放學時間及衣著板</h2>
+              <p class="card-desc">常規時間自動顯示，特別放學日自動高亮覆蓋，過日自動還原。</p>
+            </div>
+          </div>
+          <div id="schedule-grade-tabs" class="grade-tabs" role="group" aria-label="選擇年級"></div>
+          <div id="schedule-cards" class="schedule-grid"></div>
+          <div id="schedule-upcoming-box" class="upcoming-exception-note" hidden></div>
+        </article>
+
+        <!-- 已綁定學號工具列（只於 Stage 2 顯示） -->
+        <article id="sibling-toolbar-card" class="card" aria-labelledby="sibling-heading" hidden>
+          <div class="card-header">
+            <div>
+              <h2 id="sibling-heading" class="card-title">我的子女學號（頁內直接簽回條）</h2>
+              <p class="card-desc">只需揀班別、學號及輸入 4 位班碼；免填姓名、免填電話、支援同一部手機切換多名同校弟妹。</p>
+            </div>
+          </div>
+
+          <div class="sibling-bar">
+            <div id="sibling-chips" class="sibling-chips" role="group" aria-label="已綁定學號切換"></div>
+            <button type="button" id="btn-open-bind" class="btn btn-outline">+ 新增同校弟妹</button>
+          </div>
+
+          <!-- 首次綁定 / 新增弟妹表單 -->
+          <form id="bind-student-form" class="bind-panel" hidden novalidate>
+            <h3 class="bind-panel-title">綁定班別與學號（絕不收集姓名或電話）</h3>
+            <div class="form-grid-3">
+              <div class="field">
+                <label class="field-label" for="bind-class">1. 選擇班別</label>
+                <select id="bind-class" class="field-control"></select>
+              </div>
+              <div class="field">
+                <label class="field-label" for="bind-seat">2. 選擇學號</label>
+                <select id="bind-seat" class="field-control"></select>
+                <p id="bind-seat-hint" class="field-hint"></p>
+              </div>
+              <div class="field">
+                <label class="field-label" for="bind-code">3. 輸入 4 位共用班碼</label>
+                <input
+                  id="bind-code"
+                  type="text"
+                  class="field-control code-input"
+                  maxlength="6"
+                  autocomplete="off"
+                  autocapitalize="characters"
+                  placeholder="例如：M7K4"
+                >
+                <p id="bind-code-hint" class="field-hint"></p>
+              </div>
+            </div>
+
+            <label class="confirm-seat-box" for="bind-confirm-check">
+              <input id="bind-confirm-check" type="checkbox" class="confirm-checkbox">
+              <span id="bind-confirm-text" class="confirm-seat-text">
+                我已核對並確認：你所選學號係 2B 班 15 號
+              </span>
+            </label>
+
+            <p id="bind-error" class="form-error" role="alert" hidden></p>
+
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">確認綁定此學號</button>
+              <button type="button" id="btn-cancel-bind" class="btn btn-ghost">取消</button>
+            </div>
+          </form>
+        </article>
+
+        <!-- 最新校務通告與頁內一鍵回條 -->
+        <section class="notices-section" aria-labelledby="notices-heading">
+          <div class="section-head-row">
+            <div>
+              <h2 id="notices-heading" class="section-title">最新校務通告</h2>
+              <p class="section-sub">無須跳轉頁面，需要簽署的通告可直接於通告卡下方點選確認。</p>
+            </div>
+            <label class="filter-toggle" for="parent-filter-my-grade">
+              <input id="parent-filter-my-grade" type="checkbox">
+              <span>只顯示目前所選年級</span>
+            </label>
+          </div>
+          <div id="parent-notices-list" class="notices-list"></div>
+        </section>
+      </section>
+
+      <!-- =========================================================
+           畫面 2：老師純睇點算頁（百分百純睇、零修改權限）
+           ========================================================= -->
+      <section id="view-teacher" class="view-section" hidden aria-label="老師純睇點算頁">
+        <article id="teacher-lock-gate" class="card lock-card">
+          <h2 class="card-title">老師純睇點算頁</h2>
+          <p class="card-desc">
+            此頁為百分百純睇點算介面（零修改權限），供班主任及科任老師查閱各班網上回條點算結果及下載自動對號試算表。
+          </p>
+          <form id="teacher-unlock-form" class="unlock-form" novalidate>
+            <div class="field">
+              <label class="field-label" for="teacher-passcode-input">請輸入老師純睇碼</label>
+              <input
+                id="teacher-passcode-input"
+                type="password"
+                class="field-control"
+                autocomplete="off"
+                placeholder="輸入老師純睇碼"
+              >
+              <p id="teacher-passcode-demo-hint" class="field-hint"></p>
+            </div>
+            <p id="teacher-unlock-error" class="form-error" role="alert" hidden></p>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">進入老師純睇點算頁</button>
+            </div>
+          </form>
+        </article>
+
+        <div id="teacher-workspace" hidden>
+          <article class="card">
+            <div class="card-header card-header-wrap">
+              <div>
+                <div class="badge-row">
+                  <span class="badge badge-readonly">純睇模式・零修改權限</span>
+                  <span id="teacher-stage-badge" class="badge badge-neutral"></span>
+                </div>
+                <h2 class="card-title">班別回條點算總覽</h2>
+              </div>
+              <div class="toolbar-actions">
+                <button type="button" id="btn-copy-teacher-bookmark" class="btn btn-outline">
+                  複製本班專屬純睇書籤連結
+                </button>
+                <button type="button" id="btn-lock-teacher" class="btn btn-ghost">鎖定離開</button>
+              </div>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="field">
+                <label class="field-label" for="teacher-class-select">選擇班別</label>
+                <select id="teacher-class-select" class="field-control"></select>
+              </div>
+              <div class="field">
+                <label class="field-label" for="teacher-notice-select">選擇需回條通告</label>
+                <select id="teacher-notice-select" class="field-control"></select>
+              </div>
+            </div>
+          </article>
+
+          <div id="teacher-tally-container"></div>
+        </div>
+      </section>
+
+      <!-- =========================================================
+           畫面 3：校務處 3 格極簡發佈及管理頁
+           ========================================================= -->
+      <section id="view-admin" class="view-section" hidden aria-label="校務處 3 格發佈及管理頁">
+        <article id="admin-lock-gate" class="card lock-card">
+          <h2 class="card-title">校務處 3 格極簡發佈及管理頁</h2>
+          <p class="card-desc">
+            供校務處職員發佈通告、設定特別放學日、管理 12 班有效學號與共用班碼，以及於 eClass 復常後一鍵清空資料。
+          </p>
+          <form id="admin-unlock-form" class="unlock-form" novalidate>
+            <div class="field">
+              <label class="field-label" for="admin-passcode-input">請輸入校務處發佈碼</label>
+              <input
+                id="admin-passcode-input"
+                type="password"
+                class="field-control"
+                autocomplete="off"
+                placeholder="輸入校務處發佈碼"
+              >
+              <p id="admin-passcode-demo-hint" class="field-hint"></p>
+            </div>
+            <p id="admin-unlock-error" class="form-error" role="alert" hidden></p>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">解鎖校務處管理頁</button>
+            </div>
+          </form>
+        </article>
+
+        <div id="admin-workspace" hidden>
+          <!-- 頂部狀態與鎖定 -->
+          <div class="admin-top-bar">
+            <div>
+              <h2 class="section-title">校務處管理控制台</h2>
+              <p class="section-sub">永久紅色防騙聲明已鎖定於網頁原始碼，無須亦無法在此修改。</p>
+            </div>
+            <button type="button" id="btn-lock-admin" class="btn btn-ghost">鎖定離開</button>
+          </div>
+
+          <!-- A. 系統開關板 -->
+          <article class="card" aria-labelledby="admin-switches-heading">
+            <h3 id="admin-switches-heading" class="card-title">系統開關板</h3>
+            <div class="switch-list">
+              <div class="switch-item">
+                <div class="switch-copy">
+                  <strong>運作階段切換</strong>
+                  <p class="card-desc">可先以「第一階段」免密碼發佈定心資訊；準備好派發班碼時，一撳切換至「第二階段」。</p>
+                </div>
+                <div class="segmented-control" role="group" aria-label="階段切換">
+                  <button type="button" id="btn-stage-1" class="seg-btn">第一階段（純睇定心板・零通行碼）</button>
+                  <button type="button" id="btn-stage-2" class="seg-btn">第二階段（開啟 12 組班碼回條）</button>
+                </div>
+              </div>
+
+              <div class="switch-item switch-item-inline">
+                <div class="switch-copy">
+                  <strong>顯示嶺小官方校徽（開／關）</strong>
+                  <p class="card-desc">關閉時會自動改以簡潔純文字校章「嶺小」顯示。</p>
+                </div>
+                <button type="button" id="btn-toggle-logo" class="btn btn-outline">開／關</button>
+              </div>
+
+              <div class="switch-item switch-item-inline">
+                <div class="switch-copy">
+                  <strong>顯示「家長義工設計示範版」提示</strong>
+                  <p class="card-desc">校方正式啟用前請保持開啟；獲校長審批正式轉用後可一撳關閉。</p>
+                </div>
+                <button type="button" id="btn-toggle-demo" class="btn btn-outline">開／關</button>
+              </div>
+            </div>
+          </article>
+
+          <!-- B. 3 格極速發佈通告 -->
+          <article class="card" aria-labelledby="admin-publish-heading">
+            <div class="card-header">
+              <div>
+                <h3 id="admin-publish-heading" class="card-title">3 格極速發佈通告（約 10–20 秒完成）</h3>
+                <p class="card-desc">只容許貼上 <code>luaaps.edu.hk</code> 學校官網原檔連結，純文字內亦自動攔截一切外部網址，杜絕假連結風險。</p>
+              </div>
+            </div>
+
+            <form id="admin-notice-form" class="stacked-form" novalidate>
+              <!-- 第 1 格 -->
+              <fieldset class="step-box">
+                <legend class="step-legend">第 1 格：通告標題與適用年級</legend>
+                <div class="field">
+                  <label class="field-label" for="admin-notice-title">通告標題（必填）</label>
+                  <input
+                    id="admin-notice-title"
+                    type="text"
+                    class="field-control"
+                    maxlength="120"
+                    placeholder="例如：12月18日聖誕聯歡會及提早放學安排"
+                  >
+                </div>
+                <div class="field">
+                  <span class="field-label">適用年級（可多選）</span>
+                  <div class="grade-check-row">
+                    <label class="check-pill">
+                      <input type="checkbox" id="admin-grade-all" checked>
+                      <span>全校（小一至小六）</span>
+                    </label>
+                    <label class="check-pill"><input type="checkbox" class="admin-grade-cb" value="1" checked><span>小一</span></label>
+                    <label class="check-pill"><input type="checkbox" class="admin-grade-cb" value="2" checked><span>小二</span></label>
+                    <label class="check-pill"><input type="checkbox" class="admin-grade-cb" value="3" checked><span>小三</span></label>
+                    <label class="check-pill"><input type="checkbox" class="admin-grade-cb" value="4" checked><span>小四</span></label>
+                    <label class="check-pill"><input type="checkbox" class="admin-grade-cb" value="5" checked><span>小五</span></label>
+                    <label class="check-pill"><input type="checkbox" class="admin-grade-cb" value="6" checked><span>小六</span></label>
+                  </div>
+                </div>
+              </fieldset>
+
+              <!-- 第 2 格 -->
+              <fieldset class="step-box">
+                <legend class="step-legend">第 2 格：學校官網連結 或 簡短純文字</legend>
+                <div class="field">
+                  <label class="field-label" for="admin-notice-pdf-url">學校官網通告連結（選填，僅限 https://www.luaaps.edu.hk/...）</label>
+                  <input
+                    id="admin-notice-pdf-url"
+                    type="url"
+                    class="field-control"
+                    placeholder="https://www.luaaps.edu.hk/..."
+                  >
+                  <p id="admin-pdf-live-error" class="form-error" role="alert" hidden></p>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="admin-notice-body">簡短純文字內容（選填，不可夾附任何網址）</label>
+                  <textarea
+                    id="admin-notice-body"
+                    class="field-control field-textarea"
+                    rows="3"
+                    maxlength="1200"
+                    placeholder="輸入簡短校務要點（系統會自動攔截外部網址）"
+                  ></textarea>
+                  <p id="admin-body-live-error" class="form-error" role="alert" hidden></p>
+                </div>
+              </fieldset>
+
+              <!-- 第 3 格 -->
+              <fieldset class="step-box">
+                <legend class="step-legend">第 3 格：回條開關</legend>
+                <div class="radio-row">
+                  <label class="radio-pill">
+                    <input type="radio" name="admin-has-reply" value="no" checked>
+                    <span>純通知（無須回條）</span>
+                  </label>
+                  <label class="radio-pill">
+                    <input type="radio" name="admin-has-reply" value="yes">
+                    <span>需簽回條（於家長主頁直接點選）</span>
+                  </label>
+                </div>
+
+                <div id="admin-reply-config" class="reply-config-panel" hidden>
+                  <div class="preset-row">
+                    <span class="preset-label">一鍵帶入常用範本：</span>
+                    <button type="button" class="btn btn-outline btn-sm" data-reply-preset="yesno">參加／不參加</button>
+                    <button type="button" class="btn btn-outline btn-sm" data-reply-preset="dismissal">參加（家長接回）／參加（校車）／不參加</button>
+                    <button type="button" class="btn btn-outline btn-sm" data-reply-preset="attend">出席／請假</button>
+                  </div>
+
+                  <div class="field">
+                    <span class="field-label">回條選項（2 至 4 項，每項最多 40 字）</span>
+                    <div id="admin-options-list" class="options-editor-list"></div>
+                    <button type="button" id="btn-add-option" class="btn btn-outline btn-sm">+ 新增選項</button>
+                  </div>
+
+                  <div class="form-grid-2">
+                    <div class="field">
+                      <label class="field-label" for="admin-reply-mode">點算模式</label>
+                      <select id="admin-reply-mode" class="field-control">
+                        <option value="mandatory">全班必覆（老師頁顯示未交學號）</option>
+                        <option value="opt_in">自由報名／校隊（老師頁隱藏未交學號）</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="admin-notice-deadline">截止日期與時間（過鐘自動鎖掣）</label>
+                      <input id="admin-notice-deadline" type="datetime-local" class="field-control">
+                    </div>
+                  </div>
+                </div>
+              </fieldset>
+
+              <p id="admin-notice-error" class="form-error" role="alert" hidden></p>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary">立即發佈通告</button>
+                <button type="button" id="btn-reset-notice-form" class="btn btn-ghost">清除重填</button>
+              </div>
+            </form>
+
+            <div class="subsection">
+              <h4 class="subsection-title">現正發佈中的通告</h4>
+              <div id="admin-existing-notices" class="admin-list"></div>
+            </div>
+          </article>
+
+          <!-- C. 特別放學／衣著例外日（3 格） -->
+          <article class="card" aria-labelledby="admin-schedule-heading">
+            <h3 id="admin-schedule-heading" class="card-title">特別放學／衣著例外日（3 格）</h3>
+            <div class="regular-schedule-box">
+              <strong>常規上課時間（免每日修改）：</strong>
+              星期一至四 08:00–15:00；星期五 08:00–13:05；星期六、日假期免上課。只在特別日子新增以下 1 條紀錄，過日即自動還原。
+            </div>
+
+            <form id="admin-exception-form" class="stacked-form" novalidate>
+              <div class="form-grid-3">
+                <div class="field">
+                  <label class="field-label" for="exc-date">1. 特別日期</label>
+                  <input id="exc-date" type="date" class="field-control">
+                </div>
+                <div class="field">
+                  <label class="field-label" for="exc-dismissal">2. 特別放學時間</label>
+                  <input id="exc-dismissal" type="text" class="field-control" placeholder="例如：10:45 提早放學">
+                </div>
+                <div class="field">
+                  <label class="field-label" for="exc-uniform">衣著安排</label>
+                  <input id="exc-uniform" type="text" class="field-control" placeholder="例如：穿便服">
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field">
+                  <label class="field-label" for="exc-note">3. 簡短說明</label>
+                  <input id="exc-note" type="text" class="field-control" placeholder="例如：聖誕聯歡會">
+                </div>
+                <div class="field">
+                  <span class="field-label">適用年級</span>
+                  <div class="grade-check-row">
+                    <label class="check-pill"><input type="checkbox" id="exc-grade-all" checked><span>全校</span></label>
+                    <label class="check-pill"><input type="checkbox" class="exc-grade-cb" value="1" checked><span>小一</span></label>
+                    <label class="check-pill"><input type="checkbox" class="exc-grade-cb" value="2" checked><span>小二</span></label>
+                    <label class="check-pill"><input type="checkbox" class="exc-grade-cb" value="3" checked><span>小三</span></label>
+                    <label class="check-pill"><input type="checkbox" class="exc-grade-cb" value="4" checked><span>小四</span></label>
+                    <label class="check-pill"><input type="checkbox" class="exc-grade-cb" value="5" checked><span>小五</span></label>
+                    <label class="check-pill"><input type="checkbox" class="exc-grade-cb" value="6" checked><span>小六</span></label>
+                  </div>
+                </div>
+              </div>
+
+              <p id="admin-exception-error" class="form-error" role="alert" hidden></p>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary">新增特別放學日</button>
+              </div>
+            </form>
+
+            <div class="subsection">
+              <h4 class="subsection-title">已設定的特別放學日</h4>
+              <div id="admin-exceptions-list" class="admin-list"></div>
+            </div>
+          </article>
+
+          <!-- D. 12 班有效學號與班碼表 -->
+          <article class="card" aria-labelledby="admin-classes-heading">
+            <h3 id="admin-classes-heading" class="card-title">12 班有效學號與班碼表</h3>
+            <p class="card-desc">
+              只儲存純數字「尾號」及「退學／空號」（以逗號分隔，例如 <code>11</code>），嚴禁填寫任何學生姓名。按「複製班群通知範本」可立即複製不含網址的 1 句通知給班主任貼落班群。
+            </p>
+            <div id="admin-classes-list" class="classes-admin-grid"></div>
+          </article>
+
+          <!-- E. 防單點停擺交接與退場區 -->
+          <article class="card card-danger-zone" aria-labelledby="admin-handover-heading">
+            <h3 id="admin-handover-heading" class="card-title">防單點停擺交接與 eClass 復常退場區</h3>
+            <div class="handover-actions-grid">
+              <div class="handover-box">
+                <h4>1. 校務處 1 頁紙本交接簡表</h4>
+                <p class="card-desc">列印成乾淨單頁紙本放於校務處緊急檔案夾，確保即使任何一位同事請假，其他職員 1 分鐘內亦可接手操作。</p>
+                <button type="button" id="btn-print-handover" class="btn btn-outline">列印 1 頁校務處交接簡表</button>
+              </div>
+
+              <div class="handover-box handover-box-danger">
+                <h4>2. eClass 復常一鍵退場清空</h4>
+                <p class="card-desc">當學校 eClass 恢復正常後，先下載留存所需回條試算表，再按此鍵即時清空本頁所有通告、特別日子及回條紀錄。</p>
+                <button type="button" id="btn-open-wipe" class="btn btn-danger">
+                  eClass 復常：一鍵清空所有通告及回條紀錄
+                </button>
+
+                <div id="admin-wipe-confirm-box" class="wipe-confirm-box" hidden>
+                  <p class="wipe-warning-text">
+                    <strong>二次確認：</strong>此操作會即時清空所有已發佈通告、特別放學日及所有家長網上回條紀錄（只保留 12 班基本空殼設定），且無法復原。
+                  </p>
+                  <label class="confirm-seat-box" for="admin-wipe-checkbox">
+                    <input id="admin-wipe-checkbox" type="checkbox" class="confirm-checkbox">
+                    <span>我確認已完成試算表下載備份，並同意立即清空全部紀錄。</span>
+                  </label>
+                  <div class="form-actions">
+                    <button type="button" id="btn-confirm-wipe" class="btn btn-danger" disabled>確認立即清空全部紀錄</button>
+                    <button type="button" id="btn-cancel-wipe" class="btn btn-ghost">取消</button>
+                  </div>
+                </div>
+
+                <div id="admin-post-wipe-notice" class="post-wipe-notice" hidden>
+                  <strong>已清空全部通告及回條紀錄！</strong>
+                  退場最後一步：請聯絡校方 IT 負責人刪除或停用此臨時獨立代管空間（Firebase 專案），並通知家長全面回復使用學校 eClass。
+                </div>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+    </main>
+
+    <!-- 頁尾 -->
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <p class="footer-school"><strong>嶺南大學香港同學會小學</strong>｜九龍深水埗白田街三十三號（石硤尾站 A 出口）</p>
+        <p class="footer-contact">
+          校務處電話：<a href="tel:27768453">2776 8453</a>　傳真：2776 8452　學校官網：<a href="https://www.luaaps.edu.hk" target="_blank" rel="noopener noreferrer">www.luaaps.edu.hk</a>
+        </p>
+        <p class="footer-privacy">本頁嚴守零個人私隱原則：不收集學生姓名、電話、電郵或任何付款資料。</p>
+      </div>
+    </footer>
+  </div>
+
+  <!-- 專用列印單頁：校務處 1 頁交接簡表（只於 window.print() 顯示） -->
+  <section id="print-handover-sheet" class="print-only" aria-label="校務處 1 頁交接簡表">
+    <div class="print-sheet-header">
+      <h1>嶺南大學香港同學會小學｜臨時校務板「校務處 1 頁交接簡表」</h1>
+      <p>適用情境：eClass 停機期間臨時發佈校務資訊與簡單低風險回條點算　｜　校務處電話：2776 8453</p>
+    </div>
+
+    <div class="print-block">
+      <h2>一、三項絕對守則（零私隱・防釣魚）</h2>
+      <ul>
+        <li>本頁<strong>絕不收費、絕不收集學生姓名／電話／電郵、絕不設自由打字欄</strong>。</li>
+        <li>通告原檔連結只可貼上學校官方網站（<code>https://www.luaaps.edu.hk/...</code>），純文字不可附任何外部網址。</li>
+        <li><strong>紙本為準原則</strong>：如紙本回條與網上紀錄有出入，一律以家長親簽紙本為準，老師無須於網上補剔紙本。</li>
+      </ul>
+    </div>
+
+    <div class="print-block">
+      <h2>二、管理密碼存放與角色分工（校務處存檔填寫）</h2>
+      <table class="print-table">
+        <tbody>
+          <tr>
+            <th>項目</th>
+            <th>用途與權限</th>
+            <th>校方正式保管位置／備註</th>
+          </tr>
+          <tr>
+            <td>老師純睇碼</td>
+            <td>進入「老師純睇點算頁」（百分百純睇、零修改權限）</td>
+            <td>校務處緊急檔案夾／教職員內部通告（示範預設：<span id="print-teacher-code">LUAAPS-VIEW</span>）</td>
+          </tr>
+          <tr>
+            <td>校務處發佈碼</td>
+            <td>進入「校務處 3 格發佈及管理頁」（發通告、改班碼、清空退場）</td>
+            <td>校長／副校長／校務處主責職員（至少兩人共用保管）</td>
+          </tr>
+          <tr>
+            <td>12 班 4 位共用班碼</td>
+            <td>家長簽回條時核對所屬班別，派發班群訊息時<strong>嚴禁附帶任何網址</strong></td>
+            <td>見系統「12 班有效學號與班碼表」並可隨時單班更換</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="print-block">
+      <h2>三、校務處 3 步發佈通告（約 10–20 秒）</h2>
+      <ol>
+        <li>登入「校務處發佈」→ 第 1 格填寫<strong>通告標題</strong>及勾選<strong>適用年級</strong>。</li>
+        <li>第 2 格貼上<strong>學校官網通告連結</strong>（<code>luaaps.edu.hk</code>）或填寫簡短純文字（切勿貼外部連結）。</li>
+        <li>第 3 格選擇「純通知」或「需回條」（點選常用範本、揀「全班必覆」或「自由報名」、設定截止日期時間）→ 按「立即發佈通告」。</li>
+      </ol>
+      <p><em>註：常規放學時間（一至四 15:00、五 13:05）會自動顯示，僅於特別日子才需在「特別放學日」新增 1 條紀錄，過日會自動還原。</em></p>
+    </div>
+
+    <div class="print-block">
+      <h2>四、每日下載與自動對號指引（不因退學空號錯位）</h2>
+      <ol>
+        <li>班主任打開「老師純睇點算頁」（可將本班網址如 <code>?view=teacher&amp;class=2B</code> 存為書籤）。</li>
+        <li>按「下載自動對號試算表 (.csv)」，將檔案貼到學校電腦名冊新工作表。</li>
+        <li>使用試算表底部附帶的 <code>VLOOKUP</code> 公式，按 <code>2B-15</code> 標準配對編號自動對號，並重點核對標示<strong>「曾改動 N 次，請核對」</strong>之學號。</li>
+      </ol>
+    </div>
+
+    <div class="print-block">
+      <h2>五、eClass 復常退場清單</h2>
+      <ol>
+        <li>下載保存所有尚在跟進中的通告試算表（.csv）至學校內聯網歸檔。</li>
+        <li>於「校務處發佈」頁底按<strong>「eClass 復常：一鍵清空所有通告及回條紀錄」</strong>完成二次確認。</li>
+        <li>通知校方 IT 刪除或停用本臨時獨立代管空間（專案代號：<span id="print-project-id">—</span>），並通知家長全面回復使用 eClass。</li>
+      </ol>
+    </div>
+  </section>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
