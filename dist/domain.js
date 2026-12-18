@@ -11,15 +11,43 @@ export const CLASS_IDS = Object.freeze([
   '1A', '1B', '2A', '2B', '3A', '3B', '4A', '4B', '5A', '5B', '6A', '6B',
 ]);
 
+export const TEAM_SCOPES = Object.freeze([
+  Object.freeze({ scopeId: 'CHOIR', label: '學校合唱團' }),
+  Object.freeze({ scopeId: 'TRACK', label: '田徑校隊' }),
+]);
+
+export const GRADE_LABELS = Object.freeze({
+  1: '小一',
+  2: '小二',
+  3: '小三',
+  4: '小四',
+  5: '小五',
+  6: '小六',
+});
+
+export const DEFAULT_REGULAR_SCHEDULE = Object.freeze({
+  monToThu: '08:00–15:00',
+  friday: '08:00–13:05',
+  monToThuDismissal: '15:00',
+  fridayDismissal: '13:05',
+  weekendLabel: '假期免上課',
+  uniformNote: '按該班時間表穿整齊校服或運動服',
+  defaultNote: '常規上課時間（如有惡劣天氣，請按教育局及學校公布安排）',
+});
+
+const CLASS_ID_SET = new Set(CLASS_IDS);
+const TEAM_SCOPE_MAP = new Map(TEAM_SCOPES.map((item) => [item.scopeId, item.label]));
 const WEEKDAY_LABELS = Object.freeze([
   '星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六',
 ]);
 
 const SCHOOL_PDF_URL_RE = /^https:\/\/(www\.)?luaaps\.edu\.hk(\/[^\s]*)?$/;
-const BODY_EXTERNAL_LINK_RE = /(?:https?:\/\/|www\.|javascript:)/i;
+const EXTERNAL_LINK_RE = /(?:https?:\/\/|www\.|javascript:)/i;
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
+const VALID_CATEGORIES = new Set(['notice', 'homework']);
 const VALID_REPLY_MODES = new Set(['mandatory', 'opt_in']);
+const LOCKED_OPTIONS_ERROR = '已有家長提交回條，選項文字已鎖定以防錯配；您仍可修改標題、內文、官網連結、截止時間或封存通告。';
 
 const HK_PARTS_FORMATTER = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'Asia/Hong_Kong',
@@ -28,93 +56,9 @@ const HK_PARTS_FORMATTER = new Intl.DateTimeFormat('en-GB', {
   day: '2-digit',
   hour: '2-digit',
   minute: '2-digit',
+  second: '2-digit',
   hourCycle: 'h23',
 });
-
-const SEED_CLASS_SPECS = Object.freeze([
-  { classId: '1A', grade: 1, maxSeat: 26, skipSeats: [], classCode: 'H4P9' },
-  { classId: '1B', grade: 1, maxSeat: 26, skipSeats: [], classCode: 'R8N3' },
-  { classId: '2A', grade: 2, maxSeat: 27, skipSeats: [], classCode: 'W6T5' },
-  { classId: '2B', grade: 2, maxSeat: 27, skipSeats: [11], classCode: 'M7K4' },
-  { classId: '3A', grade: 3, maxSeat: 28, skipSeats: [], classCode: 'C5V8' },
-  { classId: '3B', grade: 3, maxSeat: 27, skipSeats: [9], classCode: 'D9X2' },
-  { classId: '4A', grade: 4, maxSeat: 28, skipSeats: [], classCode: 'F3Y7' },
-  { classId: '4B', grade: 4, maxSeat: 26, skipSeats: [], classCode: 'J6Z4' },
-  { classId: '5A', grade: 5, maxSeat: 29, skipSeats: [14], classCode: 'K2Q8' },
-  { classId: '5B', grade: 5, maxSeat: 28, skipSeats: [], classCode: 'L7E5' },
-  { classId: '6A', grade: 6, maxSeat: 25, skipSeats: [], classCode: 'N4U9' },
-  { classId: '6B', grade: 6, maxSeat: 26, skipSeats: [], classCode: 'P8B6' },
-]);
-
-function buildDefaultRegularSchedule() {
-  return {
-    monToThu: '08:00–15:00',
-    friday: '08:00–13:05',
-    monToThuDismissal: '15:00',
-    fridayDismissal: '13:05',
-    weekendLabel: '假期免上課',
-    uniformByGrade: {
-      1: '按該班時間表穿整齊冬季校服或運動服',
-      2: '按該班時間表穿整齊冬季校服或運動服',
-      3: '按該班時間表穿整齊冬季校服或運動服',
-      4: '按該班時間表穿整齊冬季校服或運動服',
-      5: '按該班時間表穿整齊冬季校服或運動服',
-      6: '按該班時間表穿整齊冬季校服或運動服',
-    },
-    defaultNote: '常規上課時間（如有惡劣天氣，請按教育局及學校公布安排）',
-  };
-}
-
-function buildDefaultClasses() {
-  const classes = {};
-  for (const spec of SEED_CLASS_SPECS) {
-    classes[spec.classId] = {
-      classId: spec.classId,
-      grade: spec.grade,
-      maxSeat: spec.maxSeat,
-      skipSeats: [...spec.skipSeats],
-      classCode: spec.classCode,
-    };
-  }
-  return classes;
-}
-
-function cloneClasses(sourceClasses) {
-  const fallback = buildDefaultClasses();
-  const result = {};
-  for (const classId of CLASS_IDS) {
-    const src = sourceClasses?.[classId] ?? fallback[classId];
-    const grade = Number.isInteger(src.grade) ? src.grade : fallback[classId].grade;
-    const maxSeat = Number.isInteger(src.maxSeat) && src.maxSeat >= 1 ? src.maxSeat : fallback[classId].maxSeat;
-    const skipSeats = Array.isArray(src.skipSeats)
-      ? [...new Set(src.skipSeats.filter((n) => Number.isInteger(n) && n >= 1))].sort((a, b) => a - b)
-      : [];
-    const classCode = typeof src.classCode === 'string' && src.classCode.trim()
-      ? src.classCode.trim().toUpperCase()
-      : fallback[classId].classCode;
-    result[classId] = { classId, grade, maxSeat, skipSeats, classCode };
-  }
-  return result;
-}
-
-function cloneRegularSchedule(sourceSchedule) {
-  const fallback = buildDefaultRegularSchedule();
-  if (!sourceSchedule || typeof sourceSchedule !== 'object') {
-    return fallback;
-  }
-  return {
-    monToThu: sourceSchedule.monToThu ?? fallback.monToThu,
-    friday: sourceSchedule.friday ?? fallback.friday,
-    monToThuDismissal: sourceSchedule.monToThuDismissal ?? fallback.monToThuDismissal,
-    fridayDismissal: sourceSchedule.fridayDismissal ?? fallback.fridayDismissal,
-    weekendLabel: sourceSchedule.weekendLabel ?? fallback.weekendLabel,
-    uniformByGrade: {
-      ...fallback.uniformByGrade,
-      ...(sourceSchedule.uniformByGrade ?? {}),
-    },
-    defaultNote: sourceSchedule.defaultNote ?? fallback.defaultNote,
-  };
-}
 
 function getHkDateParts(ms) {
   const numericMs = Number(ms);
@@ -156,28 +100,79 @@ function parseIsoDateUtc(dateStr) {
   ) {
     return null;
   }
-  return { normalized, dayOfWeek: date.getUTCDay() };
+  return { normalized, date, dayOfWeek: date.getUTCDay() };
 }
 
-function isAllowedSchoolPdfUrl(url) {
-  if (!SCHOOL_PDF_URL_RE.test(url)) {
-    return false;
+function normalizeClassSubset(rawList) {
+  if (!Array.isArray(rawList) || rawList.length === 0) {
+    return null;
   }
-  try {
-    const parsed = new URL(url);
-    return (
-      parsed.protocol === 'https:' &&
-      (parsed.hostname === 'luaaps.edu.hk' || parsed.hostname === 'www.luaaps.edu.hk') &&
-      parsed.username === '' &&
-      parsed.password === '' &&
-      parsed.port === ''
-    );
-  } catch {
-    return false;
+  const set = new Set();
+  for (const item of rawList) {
+    const cid = typeof item === 'string' ? item.trim().toUpperCase() : '';
+    if (!CLASS_ID_SET.has(cid)) {
+      return null;
+    }
+    set.add(cid);
   }
+  return CLASS_IDS.filter((cid) => set.has(cid));
 }
 
-function sanitizeUserCsvText(value) {
+function resolveClassesLookup(classesMap) {
+  if (Array.isArray(classesMap)) {
+    const lookup = {};
+    for (const item of classesMap) {
+      if (item && typeof item === 'object') {
+        const cid = String(item.classId ?? '').trim().toUpperCase();
+        if (CLASS_ID_SET.has(cid)) {
+          lookup[cid] = { ...item, classId: cid };
+        }
+      }
+    }
+    return lookup;
+  }
+  if (classesMap && typeof classesMap === 'object') {
+    const lookup = {};
+    for (const cid of CLASS_IDS) {
+      if (classesMap[cid] && typeof classesMap[cid] === 'object') {
+        lookup[cid] = { ...classesMap[cid], classId: cid };
+      }
+    }
+    return lookup;
+  }
+  return {};
+}
+
+function resolveRegularSchedule(settings) {
+  const src = settings?.regularSchedule && typeof settings.regularSchedule === 'object'
+    ? settings.regularSchedule
+    : settings && typeof settings === 'object' && ('monToThuDismissal' in settings || 'uniformNote' in settings)
+      ? settings
+      : {};
+  return {
+    monToThu: String(src.monToThu ?? '').trim() || DEFAULT_REGULAR_SCHEDULE.monToThu,
+    friday: String(src.friday ?? '').trim() || DEFAULT_REGULAR_SCHEDULE.friday,
+    monToThuDismissal: String(src.monToThuDismissal ?? '').trim() || DEFAULT_REGULAR_SCHEDULE.monToThuDismissal,
+    fridayDismissal: String(src.fridayDismissal ?? '').trim() || DEFAULT_REGULAR_SCHEDULE.fridayDismissal,
+    weekendLabel: String(src.weekendLabel ?? '').trim() || DEFAULT_REGULAR_SCHEDULE.weekendLabel,
+    uniformNote: String(src.uniformNote ?? '').trim() || DEFAULT_REGULAR_SCHEDULE.uniformNote,
+    defaultNote: String(src.defaultNote ?? '').trim() || DEFAULT_REGULAR_SCHEDULE.defaultNote,
+  };
+}
+
+function arraysEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sanitizeCsvText(value) {
   const str = String(value ?? '');
   return FORMULA_PREFIX_RE.test(str) ? `'${str}` : str;
 }
@@ -194,10 +189,22 @@ function encodeCsvRow(cells) {
   return cells.map(escapeCsvCell).join(',');
 }
 
+export function classIdToGrade(classId) {
+  if (typeof classId !== 'string') {
+    return null;
+  }
+  const normalized = classId.trim().toUpperCase();
+  if (!CLASS_ID_SET.has(normalized)) {
+    return null;
+  }
+  return Number(normalized[0]);
+}
+
 export function formatSeatKey(classId, seatNo) {
-  const normalizedClass = String(classId ?? '').trim().toUpperCase();
-  const num = Number(seatNo);
-  if (!normalizedClass || !Number.isInteger(num) || num < 1) {
+  const normalizedClass = typeof classId === 'string' ? classId.trim().toUpperCase() : '';
+  const validSeatInput = typeof seatNo === 'number' || (typeof seatNo === 'string' && seatNo.trim() !== '');
+  const num = validSeatInput ? Number(seatNo) : Number.NaN;
+  if (!CLASS_ID_SET.has(normalizedClass) || !Number.isInteger(num) || num < 1) {
     throw new RangeError(`Invalid seat key input: ${classId}, ${seatNo}`);
   }
   return `${normalizedClass}-${String(num).padStart(2, '0')}`;
@@ -221,153 +228,123 @@ export function getActiveSeats(classConfig) {
   return seats;
 }
 
-export function createInitialSeedState(nowMs = Date.now()) {
-  const baseMs = Number.isFinite(Number(nowMs)) ? Math.trunc(Number(nowMs)) : Date.now();
-  const hourMs = 60 * 60 * 1000;
-
-  const notices = [
-    {
-      id: 'N-20261215',
-      title: '有關 eClass 停機期間彈性校務安排及防騙提醒（模擬通告）',
-      grades: [1, 2, 3, 4, 5, 6],
-      bodyText: '因應 eClass 系統臨時故障，學校現提供此臨時校務頁供家長查閱放學時間及重要通告。停機期間校務及回條安排將彈性處理，絕不經本頁收取費用或索取個人資料。如有查詢請致電校務處 2776 8453。',
-      pdfUrl: 'https://www.luaaps.edu.hk/',
-      hasReply: false,
-      replyMode: 'none',
-      options: [],
-      deadlineMs: 0,
-      createdAtMs: baseMs - 24 * hourMs,
-    },
-    {
-      id: 'N-20261218',
-      title: '聖誕聯歡會及提早放學安排（模擬通告）',
-      grades: [1, 2, 3, 4, 5, 6],
-      bodyText: '12月18日（星期五）舉行聖誕聯歡會，全校穿便服，上午10時45分提早放學。請家長於截止前點選回條選項；如有食物敏感或特別接送叮囑，請寫於學生手冊或致電校務處 2776 8453。',
-      pdfUrl: 'https://www.luaaps.edu.hk/',
-      hasReply: true,
-      replyMode: 'mandatory',
-      options: ['已知悉並參加（家長接回）', '已知悉並參加（照搭校車）', '已知悉，不參加'],
-      deadlineMs: baseMs + 48 * hourMs,
-      createdAtMs: baseMs - 12 * hourMs,
-    },
-    {
-      id: 'N-20261219-P2',
-      title: '小二年級戶外學習日意向回條（模擬通告）',
-      grades: [2],
-      bodyText: '本通告僅適用於小二年級。請家長於截止前點選是否參加戶外學習日，以便校方預留旅遊巴座位。',
-      pdfUrl: 'https://www.luaaps.edu.hk/',
-      hasReply: true,
-      replyMode: 'mandatory',
-      options: ['參加活動', '不參加活動'],
-      deadlineMs: baseMs + 72 * hourMs,
-      createdAtMs: baseMs - 6 * hourMs,
-    },
-    {
-      id: 'N-20261220-CHOIR',
-      title: '學校合唱團假期練習回條（自由報名模擬）',
-      grades: [3, 4, 5, 6],
-      bodyText: '只限小三至小六合唱團成員填寫，非團員無須回覆。',
-      pdfUrl: 'https://www.luaaps.edu.hk/',
-      hasReply: true,
-      replyMode: 'opt_in',
-      options: ['團員出席練習', '團員請假'],
-      deadlineMs: baseMs + 72 * hourMs,
-      createdAtMs: baseMs - 3 * hourMs,
-    },
-  ];
-
-  const seedReplies = [
-    { noticeId: 'N-20261218', classId: '2B', seatNo: 1, optionIndex: 0, editCount: 1, offsetMin: 180 },
-    { noticeId: 'N-20261218', classId: '2B', seatNo: 2, optionIndex: 1, editCount: 1, offsetMin: 165 },
-    { noticeId: 'N-20261218', classId: '2B', seatNo: 4, optionIndex: 0, editCount: 1, offsetMin: 140 },
-    { noticeId: 'N-20261218', classId: '2B', seatNo: 5, optionIndex: 0, editCount: 2, offsetMin: 95 },
-    { noticeId: 'N-20261218', classId: '2B', seatNo: 8, optionIndex: 2, editCount: 1, offsetMin: 80 },
-    { noticeId: 'N-20261218', classId: '2B', seatNo: 12, optionIndex: 1, editCount: 1, offsetMin: 60 },
-    { noticeId: 'N-20261218', classId: '2B', seatNo: 15, optionIndex: 0, editCount: 1, offsetMin: 40 },
-    { noticeId: 'N-20261218', classId: '2B', seatNo: 20, optionIndex: 0, editCount: 1, offsetMin: 20 },
-    { noticeId: 'N-20261220-CHOIR', classId: '3A', seatNo: 4, optionIndex: 0, editCount: 1, offsetMin: 75 },
-    { noticeId: 'N-20261220-CHOIR', classId: '5A', seatNo: 8, optionIndex: 1, editCount: 1, offsetMin: 35 },
-  ];
-
-  const replies = {};
-  for (const item of seedReplies) {
-    const seatKey = formatSeatKey(item.classId, item.seatNo);
-    const key = `${item.noticeId}__${seatKey}`;
-    replies[key] = {
-      noticeId: item.noticeId,
-      classId: item.classId,
-      seatNo: item.seatNo,
-      seatKey,
-      optionIndex: item.optionIndex,
-      editCount: item.editCount,
-      updatedAtMs: baseMs - item.offsetMin * 60 * 1000,
-    };
+export function isAllowedSchoolPdfUrl(url) {
+  if (typeof url !== 'string') {
+    return false;
   }
-
-  return {
-    version: 1,
-    stage: 2,
-    showLogo: true,
-    showDemoBadge: true,
-    regularSchedule: buildDefaultRegularSchedule(),
-    scheduleExceptions: [
-      {
-        id: 'EX-20261218',
-        dateStr: '2026-12-18',
-        grades: [1, 2, 3, 4, 5, 6],
-        dismissalTime: '10:45 提早放學',
-        uniform: '穿便服',
-        note: '聖誕聯歡會（模擬示範）',
-      },
-    ],
-    classes: buildDefaultClasses(),
-    notices,
-    replies,
-  };
+  if (url === '') {
+    return true;
+  }
+  if (/\s/.test(url) || !SCHOOL_PDF_URL_RE.test(url)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'luaaps.edu.hk' || parsed.hostname === 'www.luaaps.edu.hk') &&
+      parsed.username === '' &&
+      parsed.password === '' &&
+      parsed.port === ''
+    );
+  } catch {
+    return false;
+  }
 }
 
-export function createCleanEmptyState(baseState) {
-  return {
-    version: baseState?.version ?? 1,
-    stage: baseState?.stage === 1 ? 1 : 2,
-    showLogo: typeof baseState?.showLogo === 'boolean' ? baseState.showLogo : true,
-    showDemoBadge: typeof baseState?.showDemoBadge === 'boolean' ? baseState.showDemoBadge : true,
-    regularSchedule: cloneRegularSchedule(baseState?.regularSchedule),
-    scheduleExceptions: [],
-    classes: cloneClasses(baseState?.classes),
-    notices: [],
-    replies: {},
-  };
+export function hasExternalLink(text) {
+  return EXTERNAL_LINK_RE.test(String(text ?? ''));
 }
 
-export function resolveScheduleForGrade(state, grade, dateStr) {
+export function formatTargetsLabel(targetClasses, teamScope = '') {
+  const normalizedTeam = typeof teamScope === 'string' ? teamScope.trim().toUpperCase() : '';
+  if (normalizedTeam) {
+    return TEAM_SCOPE_MAP.get(normalizedTeam) ?? normalizedTeam;
+  }
+  if (!Array.isArray(targetClasses) || targetClasses.length === 0) {
+    return '';
+  }
+  const rawUpper = targetClasses.map((c) => String(c ?? '').trim().toUpperCase());
+  if (rawUpper.includes('ALL')) {
+    return '全校（1A–6B）';
+  }
+  const set = new Set(rawUpper.filter((c) => CLASS_ID_SET.has(c)));
+  const ordered = CLASS_IDS.filter((cid) => set.has(cid));
+  if (ordered.length === 0) {
+    return '';
+  }
+  if (ordered.length === CLASS_IDS.length) {
+    return '全校（1A–6B）';
+  }
+  const completeGrades = [];
+  let allCompletePairs = true;
+  for (let grade = 1; grade <= 6; grade += 1) {
+    const hasA = set.has(`${grade}A`);
+    const hasB = set.has(`${grade}B`);
+    if (hasA && hasB) {
+      completeGrades.push(grade);
+    } else if (hasA || hasB) {
+      allCompletePairs = false;
+      break;
+    }
+  }
+  if (allCompletePairs && completeGrades.length > 0) {
+    const gradeText = completeGrades.map((g) => GRADE_LABELS[g]).join('、');
+    return `${gradeText}（${ordered.join('、')}）`;
+  }
+  if (ordered.length === 1) {
+    return `${ordered[0]} 班`;
+  }
+  return ordered.join('、');
+}
+
+export function resolveScheduleForClass(settings, exceptions, classId, dateStr) {
   const parsed = parseIsoDateUtc(dateStr);
   if (!parsed) {
     throw new RangeError(`Invalid YYYY-MM-DD dateStr: ${dateStr}`);
   }
-  const gradeNum = Number(grade);
+  const normalizedClass = String(classId ?? '').trim().toUpperCase();
   const { normalized, dayOfWeek } = parsed;
   const weekdayLabel = WEEKDAY_LABELS[dayOfWeek];
   const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
-  const regular = cloneRegularSchedule(state?.regularSchedule);
-  const regularUniform = regular.uniformByGrade[gradeNum] ?? regular.uniformByGrade[1];
+  const regular = resolveRegularSchedule(settings);
 
-  const exceptions = Array.isArray(state?.scheduleExceptions) ? state.scheduleExceptions : [];
-  const matchedException = exceptions.find((item) => {
+  const list = Array.isArray(exceptions) ? exceptions : [];
+  let bestException = null;
+  let bestUpdated = -Infinity;
+
+  for (const item of list) {
     if (!item || typeof item !== 'object') {
-      return false;
+      continue;
     }
-    const exDate = String(item.dateStr ?? item.date ?? '').trim();
-    return exDate === normalized && Array.isArray(item.grades) && item.grades.includes(gradeNum);
-  });
+    const exDate = String(item.dateStr ?? '').trim();
+    if (exDate !== normalized) {
+      continue;
+    }
+    const targets = Array.isArray(item.targetClasses)
+      ? item.targetClasses.map((c) => String(c ?? '').trim().toUpperCase())
+      : [];
+    const matches = !normalizedClass || normalizedClass === 'ALL'
+      ? targets.includes('ALL') || CLASS_IDS.every((cid) => targets.includes(cid))
+      : targets.includes('ALL') || targets.includes(normalizedClass);
+    if (!matches) {
+      continue;
+    }
+    const updated = Number.isFinite(Number(item.updatedAtMs)) ? Number(item.updatedAtMs) : 0;
+    if (updated >= bestUpdated) {
+      bestUpdated = updated;
+      bestException = item;
+    }
+  }
 
-  if (matchedException) {
+  if (bestException) {
+    const fallbackDismissal = dayOfWeek === 5 ? regular.fridayDismissal : regular.monToThuDismissal;
     return {
       dateStr: normalized,
       weekdayLabel,
-      dismissalTime: String(matchedException.dismissalTime ?? '').trim() || regular.monToThuDismissal,
-      uniform: String(matchedException.uniform ?? '').trim() || regularUniform,
-      note: String(matchedException.note ?? '').trim(),
+      dismissalTime: String(bestException.dismissalTime ?? '').trim() || fallbackDismissal,
+      uniform: String(bestException.uniform ?? '').trim() || regular.uniformNote,
+      note: String(bestException.note ?? '').trim(),
       isException: true,
       isWeekend,
     };
@@ -385,72 +362,167 @@ export function resolveScheduleForGrade(state, grade, dateStr) {
     };
   }
 
-  const dismissalTime = dayOfWeek === 5 ? regular.fridayDismissal : regular.monToThuDismissal;
   return {
     dateStr: normalized,
     weekdayLabel,
-    dismissalTime,
-    uniform: regularUniform,
+    dismissalTime: dayOfWeek === 5 ? regular.fridayDismissal : regular.monToThuDismissal,
+    uniform: regular.uniformNote,
     note: regular.defaultNote,
     isException: false,
     isWeekend: false,
   };
 }
 
-export function validateNoticeInput(rawInput) {
+export function validateNoticePayload(
+  rawInput,
+  {
+    actorRole,
+    actorScope,
+    actorLabel,
+    existingNotice = null,
+    existingReplyCount = 0,
+    nowMs = Date.now(),
+  } = {},
+) {
   if (!rawInput || typeof rawInput !== 'object') {
     return { ok: false, error: '通告資料格式無效' };
   }
+  if (actorRole !== 'admin' && actorRole !== 'teacher') {
+    return { ok: false, error: '操作身份無效' };
+  }
 
-  const title = typeof rawInput.title === 'string' ? rawInput.title.trim() : '';
+  const scope = typeof actorScope === 'string' ? actorScope.trim().toUpperCase() : '';
+  const label = typeof actorLabel === 'string' ? actorLabel.trim() : '';
+  const timestampMs = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Math.trunc(Number(nowMs)) : Date.now();
+
+  const rawCategory = rawInput.category === undefined
+    ? (existingNotice?.category ?? 'notice')
+    : (rawInput.category === null || rawInput.category === '' ? 'notice' : String(rawInput.category).trim());
+  if (!VALID_CATEGORIES.has(rawCategory)) {
+    return { ok: false, error: '分類只限「校務通告」或「功課／提醒」' };
+  }
+
+  const titleSrc = rawInput.title === undefined ? existingNotice?.title : rawInput.title;
+  const title = typeof titleSrc === 'string' ? titleSrc.trim() : '';
   if (title.length < 2 || title.length > 120) {
-    return { ok: false, error: '通告標題須為 2 至 120 字' };
+    return { ok: false, error: '標題須為 2 至 120 字' };
+  }
+  if (hasExternalLink(title)) {
+    return { ok: false, error: '為防詐騙，標題不可包含外部網址或連結' };
   }
 
-  if (!Array.isArray(rawInput.grades) || rawInput.grades.length === 0) {
-    return { ok: false, error: '請至少選擇一個適用年級（小一至小六）' };
-  }
-  const normalizedGrades = [];
-  for (const g of rawInput.grades) {
-    const num = Number(g);
-    if (!Number.isInteger(num) || num < 1 || num > 6) {
-      return { ok: false, error: '適用年級只限小一至小六（1 至 6）' };
-    }
-    if (!normalizedGrades.includes(num)) {
-      normalizedGrades.push(num);
-    }
-  }
-  normalizedGrades.sort((a, b) => a - b);
-
-  const bodyText = rawInput.bodyText == null ? '' : String(rawInput.bodyText).trim();
+  const bodySrc = rawInput.bodyText === undefined ? (existingNotice?.bodyText ?? '') : rawInput.bodyText;
+  const bodyText = bodySrc == null ? '' : String(bodySrc).trim();
   if (bodyText.length > 1200) {
-    return { ok: false, error: '通告內文不可超過 1200 字' };
+    return { ok: false, error: '內文不可超過 1200 字' };
   }
-  if (BODY_EXTERNAL_LINK_RE.test(bodyText)) {
-    return { ok: false, error: '為防詐騙，通告內文不可貼上外部網址或連結' };
+  if (hasExternalLink(bodyText)) {
+    return { ok: false, error: '為防詐騙，內文不可貼上外部網址或連結' };
   }
 
-  const pdfUrl = rawInput.pdfUrl == null ? '' : String(rawInput.pdfUrl).trim();
-  if (pdfUrl && !isAllowedSchoolPdfUrl(pdfUrl)) {
+  const pdfSrc = rawInput.pdfUrl === undefined ? (existingNotice?.pdfUrl ?? '') : rawInput.pdfUrl;
+  const pdfUrl = pdfSrc == null ? '' : String(pdfSrc).trim();
+  if (!isAllowedSchoolPdfUrl(pdfUrl)) {
     return { ok: false, error: '官方通告連結只限學校網站（https://www.luaaps.edu.hk/...）' };
   }
 
-  const hasReply = Boolean(rawInput.hasReply);
+  let targetClasses = [];
+  let teamScope = '';
+  const isClassTeacher = actorRole === 'teacher' && CLASS_ID_SET.has(scope);
+  const isTeamTeacher = actorRole === 'teacher' && TEAM_SCOPE_MAP.has(scope);
+
+  if (actorRole === 'teacher') {
+    if (!isClassTeacher && !isTeamTeacher) {
+      return { ok: false, error: '老師權限範圍無效' };
+    }
+    if (isClassTeacher) {
+      const requestedTeam = rawInput.teamScope === undefined
+        ? String(existingNotice?.teamScope ?? '').trim().toUpperCase()
+        : String(rawInput.teamScope ?? '').trim().toUpperCase();
+      if (requestedTeam !== '') {
+        return { ok: false, error: '班主任只可發佈本班事項，不可指定校隊組別' };
+      }
+      if (rawInput.targetClasses === undefined || rawInput.targetClasses === null) {
+        targetClasses = [scope];
+      } else {
+        const normalizedTargets = normalizeClassSubset(rawInput.targetClasses);
+        if (!normalizedTargets || normalizedTargets.length !== 1 || normalizedTargets[0] !== scope) {
+          return { ok: false, error: `班主任只可發佈給 ${scope} 班，不可跨班發佈` };
+        }
+        targetClasses = [scope];
+      }
+      teamScope = '';
+    } else {
+      const requestedTeam = rawInput.teamScope === undefined
+        ? String(existingNotice?.teamScope ?? scope).trim().toUpperCase()
+        : String(rawInput.teamScope ?? '').trim().toUpperCase();
+      if (requestedTeam !== '' && requestedTeam !== scope) {
+        return { ok: false, error: '校隊老師只可發佈所屬校隊事項' };
+      }
+      teamScope = scope;
+      const targetsSrc = rawInput.targetClasses === undefined
+        ? existingNotice?.targetClasses
+        : rawInput.targetClasses;
+      if (targetsSrc === undefined || targetsSrc === null || (Array.isArray(targetsSrc) && targetsSrc.length === 0)) {
+        targetClasses = [...CLASS_IDS];
+      } else {
+        const normalizedTargets = normalizeClassSubset(targetsSrc);
+        if (!normalizedTargets) {
+          return { ok: false, error: '適用班別無效，請選擇有效班別（1A 至 6B）' };
+        }
+        targetClasses = normalizedTargets;
+      }
+    }
+  } else {
+    const requestedTeam = rawInput.teamScope === undefined
+      ? String(existingNotice?.teamScope ?? '').trim().toUpperCase()
+      : String(rawInput.teamScope ?? '').trim().toUpperCase();
+    if (requestedTeam !== '' && !TEAM_SCOPE_MAP.has(requestedTeam)) {
+      return { ok: false, error: '校隊組別無效' };
+    }
+    teamScope = requestedTeam;
+    const targetsSrc = rawInput.targetClasses === undefined
+      ? existingNotice?.targetClasses
+      : rawInput.targetClasses;
+    const normalizedTargets = normalizeClassSubset(targetsSrc);
+    if (!normalizedTargets) {
+      return { ok: false, error: '請至少選擇一個有效適用班別（1A 至 6B）' };
+    }
+    targetClasses = normalizedTargets;
+  }
+
+  const hasReply = rawInput.hasReply === undefined
+    ? Boolean(existingNotice?.hasReply)
+    : Boolean(rawInput.hasReply);
+  const lockedByReplies = Boolean(existingNotice) && Number(existingReplyCount) > 0;
+
+  if (lockedByReplies && hasReply !== Boolean(existingNotice.hasReply)) {
+    return { ok: false, error: LOCKED_OPTIONS_ERROR };
+  }
+
   let replyMode = 'none';
   let options = [];
   let deadlineMs = 0;
 
   if (hasReply) {
-    if (!VALID_REPLY_MODES.has(rawInput.replyMode)) {
+    const modeSrc = rawInput.replyMode === undefined ? existingNotice?.replyMode : rawInput.replyMode;
+    replyMode = isTeamTeacher ? 'opt_in' : modeSrc;
+    if (!VALID_REPLY_MODES.has(replyMode)) {
       return { ok: false, error: '請選擇點算模式（全班必覆或自由報名）' };
     }
-    replyMode = rawInput.replyMode;
+    if (lockedByReplies && replyMode !== (existingNotice.replyMode ?? 'none')) {
+      return { ok: false, error: LOCKED_OPTIONS_ERROR };
+    }
 
-    if (!Array.isArray(rawInput.options)) {
+    const optionsSrc = rawInput.options === undefined ? existingNotice?.options : rawInput.options;
+    if (!Array.isArray(optionsSrc)) {
+      if (lockedByReplies) {
+        return { ok: false, error: LOCKED_OPTIONS_ERROR };
+      }
       return { ok: false, error: '回條選項須為 2 至 4 個非空白項目' };
     }
     const trimmedOptions = [];
-    for (const rawOpt of rawInput.options) {
+    for (const rawOpt of optionsSrc) {
       if (typeof rawOpt !== 'string') {
         return { ok: false, error: '回條選項必須為文字' };
       }
@@ -461,11 +533,21 @@ export function validateNoticeInput(rawInput) {
       if (trimmed.length > 40) {
         return { ok: false, error: '每個回條選項不可超過 40 字' };
       }
-      if (BODY_EXTERNAL_LINK_RE.test(trimmed)) {
+      if (hasExternalLink(trimmed)) {
         return { ok: false, error: '回條選項不可包含網址連結' };
       }
       trimmedOptions.push(trimmed);
     }
+
+    if (lockedByReplies) {
+      const existingOptions = Array.isArray(existingNotice.options)
+        ? existingNotice.options.map((opt) => String(opt ?? '').trim())
+        : [];
+      if (!arraysEqual(trimmedOptions, existingOptions)) {
+        return { ok: false, error: LOCKED_OPTIONS_ERROR };
+      }
+    }
+
     if (trimmedOptions.length < 2 || trimmedOptions.length > 4) {
       return { ok: false, error: '回條選項須為 2 至 4 個非空白項目' };
     }
@@ -474,23 +556,45 @@ export function validateNoticeInput(rawInput) {
     }
     options = trimmedOptions;
 
-    if (
-      typeof rawInput.deadlineMs !== 'number' ||
-      !Number.isFinite(rawInput.deadlineMs) ||
-      rawInput.deadlineMs <= 0
-    ) {
+    const deadlineSrc = rawInput.deadlineMs === undefined ? existingNotice?.deadlineMs : rawInput.deadlineMs;
+    if (typeof deadlineSrc !== 'number' || !Number.isFinite(deadlineSrc) || deadlineSrc <= 0) {
       return { ok: false, error: '請設定有效的回條截止時間' };
     }
-    deadlineMs = Math.trunc(rawInput.deadlineMs);
+    deadlineMs = Math.trunc(deadlineSrc);
+  }
+
+  const archived = Boolean(rawInput.archived ?? existingNotice?.archived ?? false);
+
+  if (existingNotice) {
+    return {
+      ok: true,
+      notice: {
+        id: existingNotice.id,
+        title,
+        targetClasses,
+        teamScope,
+        authorLabel: existingNotice.authorLabel,
+        authorScope: existingNotice.authorScope,
+        category: rawCategory,
+        bodyText,
+        pdfUrl,
+        hasReply,
+        replyMode,
+        options,
+        deadlineMs,
+        archived,
+        createdAtMs: existingNotice.createdAtMs,
+        updatedAtMs: timestampMs,
+      },
+    };
   }
 
   const rawId = typeof rawInput.id === 'string' ? rawInput.id.trim() : '';
-  const createdAtMs =
-    typeof rawInput.createdAtMs === 'number' &&
+  const createdAtMs = typeof rawInput.createdAtMs === 'number' &&
     Number.isFinite(rawInput.createdAtMs) &&
     rawInput.createdAtMs > 0
-      ? Math.trunc(rawInput.createdAtMs)
-      : Date.now();
+    ? Math.trunc(rawInput.createdAtMs)
+    : timestampMs;
   const id = rawId || `N-${createdAtMs}`;
 
   return {
@@ -498,117 +602,90 @@ export function validateNoticeInput(rawInput) {
     notice: {
       id,
       title,
-      grades: normalizedGrades,
+      targetClasses,
+      teamScope,
+      authorLabel: label || (actorRole === 'admin' ? '校務處' : scope),
+      authorScope: scope || (actorRole === 'admin' ? 'ADMIN' : ''),
+      category: rawCategory,
       bodyText,
       pdfUrl,
       hasReply,
       replyMode,
       options,
       deadlineMs,
+      archived,
       createdAtMs,
+      updatedAtMs: timestampMs,
     },
   };
 }
 
-export function verifyClassCode(state, classId, codeInput) {
-  if (!state || !state.classes || typeof classId !== 'string' || typeof codeInput !== 'string') {
-    return false;
+export function validateExceptionPayload(rawInput) {
+  if (!rawInput || typeof rawInput !== 'object') {
+    return { ok: false, error: '特別安排資料格式無效' };
   }
-  const normalizedClass = classId.trim().toUpperCase();
-  const expected = state.classes[normalizedClass]?.classCode;
-  if (typeof expected !== 'string' || !expected.trim()) {
-    return false;
+
+  const parsed = parseIsoDateUtc(rawInput.dateStr);
+  if (!parsed) {
+    return { ok: false, error: '請輸入有效日期（YYYY-MM-DD）' };
   }
-  const actual = codeInput.trim().toUpperCase();
-  return actual.length > 0 && actual === expected.trim().toUpperCase();
+
+  const targetClasses = normalizeClassSubset(rawInput.targetClasses);
+  if (!targetClasses) {
+    return { ok: false, error: '請至少選擇一個有效適用班別（1A 至 6B）' };
+  }
+
+  const dismissalTime = typeof rawInput.dismissalTime === 'string' ? rawInput.dismissalTime.trim() : '';
+  if (dismissalTime.length < 1 || dismissalTime.length > 40) {
+    return { ok: false, error: '放學時間須為 1 至 40 字' };
+  }
+  if (hasExternalLink(dismissalTime)) {
+    return { ok: false, error: '放學時間不可包含網址連結' };
+  }
+
+  const uniform = typeof rawInput.uniform === 'string' ? rawInput.uniform.trim() : '';
+  if (uniform.length < 1 || uniform.length > 60) {
+    return { ok: false, error: '衣著安排須為 1 至 60 字' };
+  }
+  if (hasExternalLink(uniform)) {
+    return { ok: false, error: '衣著安排不可包含網址連結' };
+  }
+
+  const note = rawInput.note == null ? '' : String(rawInput.note).trim();
+  if (note.length > 120) {
+    return { ok: false, error: '備註不可超過 120 字' };
+  }
+  if (hasExternalLink(note)) {
+    return { ok: false, error: '備註不可包含網址連結' };
+  }
+
+  const updatedAtMs = typeof rawInput.updatedAtMs === 'number' &&
+    Number.isFinite(rawInput.updatedAtMs) &&
+    rawInput.updatedAtMs > 0
+    ? Math.trunc(rawInput.updatedAtMs)
+    : Date.now();
+
+  const rawId = typeof rawInput.id === 'string' ? rawInput.id.trim() : '';
+  const scopeSuffix = targetClasses.length === CLASS_IDS.length ? 'ALL' : targetClasses.join('_');
+  const id = rawId || `EX-${parsed.normalized.replace(/-/g, '')}-${scopeSuffix}`;
+
+  return {
+    ok: true,
+    exception: {
+      id,
+      dateStr: parsed.normalized,
+      targetClasses,
+      dismissalTime,
+      uniform,
+      note,
+      updatedAtMs,
+    },
+  };
 }
 
-export function applyReplySubmission(state, { noticeId, classId, seatNo, optionIndex, nowMs = Date.now() } = {}) {
-  if (!state || state.stage !== 2) {
-    return { ok: false, error: '目前為第一階段純睇模式，暫未開放網上提交回條' };
-  }
-
-  const notice = Array.isArray(state.notices)
-    ? state.notices.find((item) => item && item.id === noticeId)
-    : null;
-  if (!notice) {
-    return { ok: false, error: '找不到相關通告' };
-  }
-  if (!notice.hasReply) {
-    return { ok: false, error: '此通告為純通知，無須提交回條' };
-  }
-
-  const normalizedClass = String(classId ?? '').trim().toUpperCase();
-  const classConfig = state.classes?.[normalizedClass];
-  if (!classConfig) {
-    return { ok: false, error: '班別資料無效' };
-  }
-  if (!Array.isArray(notice.grades) || !notice.grades.includes(classConfig.grade)) {
-    return { ok: false, error: `此通告不適用於 ${normalizedClass} 班` };
-  }
-
-  const numericSeat = Number(seatNo);
-  if (!Number.isInteger(numericSeat) || numericSeat < 1) {
-    return { ok: false, error: '學號無效' };
-  }
+export function computeClassTally(notice, classConfig, repliesArray) {
+  const normalizedClass = String(classConfig?.classId ?? '').trim().toUpperCase();
   const activeSeats = getActiveSeats(classConfig);
-  if (!activeSeats.includes(numericSeat)) {
-    return {
-      ok: false,
-      error: `學號 ${formatSeatKey(normalizedClass, numericSeat)} 不在有效名單內（或屬退學空號）`,
-    };
-  }
-
-  const timestampMs = Number(nowMs);
-  if (!Number.isFinite(timestampMs) || !Number.isFinite(notice.deadlineMs) || timestampMs > notice.deadlineMs) {
-    return { ok: false, error: '此回條已過截止時間，系統已自動鎖定；如有需要請致電校務處 2776 8453' };
-  }
-
-  if (
-    !Number.isInteger(optionIndex) ||
-    !Array.isArray(notice.options) ||
-    optionIndex < 0 ||
-    optionIndex >= notice.options.length
-  ) {
-    return { ok: false, error: '請選擇有效的回條選項' };
-  }
-
-  const seatKey = formatSeatKey(normalizedClass, numericSeat);
-  const replyKey = `${notice.id}__${seatKey}`;
-  const existing = state.replies?.[replyKey];
-  const editCount = existing && Number.isInteger(existing.editCount) && existing.editCount >= 1
-    ? existing.editCount + 1
-    : 1;
-
-  const record = {
-    noticeId: notice.id,
-    classId: normalizedClass,
-    seatNo: numericSeat,
-    seatKey,
-    optionIndex,
-    editCount,
-    updatedAtMs: Math.trunc(timestampMs),
-  };
-
-  const nextState = {
-    ...state,
-    replies: {
-      ...(state.replies ?? {}),
-      [replyKey]: record,
-    },
-  };
-
-  return { ok: true, nextState, record };
-}
-
-export function computeClassTally(state, noticeId, classId) {
-  const normalizedClass = String(classId ?? '').trim().toUpperCase();
-  const classConfig = state?.classes?.[normalizedClass] ?? null;
-  const notice = Array.isArray(state?.notices)
-    ? state.notices.find((item) => item && item.id === noticeId)
-    : null;
-
-  const activeSeats = classConfig ? getActiveSeats(classConfig) : [];
   const options = Array.isArray(notice?.options) ? notice.options : [];
   const optionCounts = options.map((label, optionIndex) => ({
     optionIndex,
@@ -618,14 +695,15 @@ export function computeClassTally(state, noticeId, classId) {
 
   if (
     !classConfig ||
+    !CLASS_ID_SET.has(normalizedClass) ||
     !notice ||
     !notice.hasReply ||
-    !Array.isArray(notice.grades) ||
-    !notice.grades.includes(classConfig.grade)
+    !Array.isArray(notice.targetClasses) ||
+    !notice.targetClasses.includes(normalizedClass)
   ) {
     return {
       classId: normalizedClass,
-      noticeId: String(noticeId ?? ''),
+      noticeId: String(notice?.id ?? ''),
       replyMode: notice?.replyMode ?? 'none',
       activeSeatCount: activeSeats.length,
       repliedCount: 0,
@@ -637,7 +715,30 @@ export function computeClassTally(state, noticeId, classId) {
   }
 
   const replyMode = notice.replyMode === 'opt_in' ? 'opt_in' : 'mandatory';
-  const replies = state?.replies ?? {};
+  const repliesBySeat = new Map();
+  if (Array.isArray(repliesArray)) {
+    for (const r of repliesArray) {
+      if (!r || typeof r !== 'object') {
+        continue;
+      }
+      if (r.noticeId !== notice.id) {
+        continue;
+      }
+      const rClass = String(r.classId ?? '').trim().toUpperCase();
+      if (rClass !== normalizedClass) {
+        continue;
+      }
+      const seatNo = Number(r.seatNo);
+      if (!Number.isInteger(seatNo) || seatNo < 1) {
+        continue;
+      }
+      const prev = repliesBySeat.get(seatNo);
+      if (!prev || Number(r.updatedAtMs ?? 0) >= Number(prev.updatedAtMs ?? 0)) {
+        repliesBySeat.set(seatNo, r);
+      }
+    }
+  }
+
   const unsignedSeats = [];
   const rows = [];
   let repliedCount = 0;
@@ -645,7 +746,7 @@ export function computeClassTally(state, noticeId, classId) {
 
   for (const seatNo of activeSeats) {
     const seatKey = formatSeatKey(normalizedClass, seatNo);
-    const reply = replies[`${notice.id}__${seatKey}`] ?? null;
+    const reply = repliesBySeat.get(seatNo) ?? null;
     const isValidReply = Boolean(
       reply &&
       Number.isInteger(reply.optionIndex) &&
@@ -703,37 +804,111 @@ export function computeClassTally(state, noticeId, classId) {
   };
 }
 
-export function buildTallyCsv(state, noticeId, classFilter = 'ALL') {
-  const header = ['標準配對編號', '班別', '學號', '網上回覆結果', '最後紀錄時間', '改動次數提示', '對號提示'];
+export function computeSchoolMatrix(notice, classesMap, allNoticeReplies) {
+  const lookup = resolveClassesLookup(classesMap);
+  const replies = Array.isArray(allNoticeReplies) ? allNoticeReplies : [];
+  const byClass = {};
+  const rows = [];
+  let totalActive = 0;
+  let totalReplied = 0;
+  let totalUnsigned = 0;
+  let totalMultiEdit = 0;
+
+  for (const cid of CLASS_IDS) {
+    const classConfig = lookup[cid] ?? { classId: cid, grade: classIdToGrade(cid), maxSeat: 0, skipSeats: [] };
+    const applicable = Boolean(notice && Array.isArray(notice.targetClasses) && notice.targetClasses.includes(cid));
+    if (applicable) {
+      const tally = computeClassTally(notice, classConfig, replies);
+      const activeSeatCount = tally.activeSeatCount;
+      const repliedCount = tally.repliedCount;
+      const unsignedCount = tally.unsignedSeats.length;
+      const multiEditCount = tally.multiEditCount;
+      const complete = applicable && activeSeatCount > 0 && unsignedCount === 0;
+      const entry = {
+        classId: cid,
+        applicable: true,
+        activeSeatCount,
+        repliedCount,
+        unsignedCount,
+        unsignedSeats: tally.unsignedSeats,
+        optionCounts: tally.optionCounts,
+        multiEditCount,
+        complete,
+      };
+      byClass[cid] = entry;
+      rows.push(entry);
+      totalActive += activeSeatCount;
+      totalReplied += repliedCount;
+      totalUnsigned += unsignedCount;
+      totalMultiEdit += multiEditCount;
+    } else {
+      const entry = {
+        classId: cid,
+        applicable: false,
+        activeSeatCount: 0,
+        repliedCount: 0,
+        unsignedCount: 0,
+        unsignedSeats: [],
+        optionCounts: [],
+        multiEditCount: 0,
+        complete: false,
+      };
+      byClass[cid] = entry;
+      rows.push(entry);
+    }
+  }
+
+  return {
+    noticeId: String(notice?.id ?? ''),
+    replyMode: notice?.replyMode ?? 'none',
+    totalActive,
+    totalReplied,
+    totalUnsigned,
+    totalMultiEdit,
+    byClass,
+    rows,
+  };
+}
+
+export function buildUnsignedChaseText(noticeTitle, classId, unsignedSeats) {
+  const normalizedClass = String(classId ?? '').trim().toUpperCase();
+  const title = String(noticeTitle ?? '').trim();
+  const seats = Array.isArray(unsignedSeats)
+    ? [...new Set(unsignedSeats.map(Number).filter((n) => Number.isInteger(n) && n >= 1))].sort((a, b) => a - b)
+    : [];
+
+  if (seats.length === 0) {
+    return `【${normalizedClass} 班回條提示】「${title}」本班有效學號均已有網上紀錄。`;
+  }
+  const seatList = seats.map((n) => `${n} 號`).join('、');
+  return `【${normalizedClass} 班回條提示】「${title}」以下學號尚未見網上回條紀錄：${seatList}（如已交親簽紙本回條則無須理會；本訊息不附網址連結，請由學校官方入口進入）。`;
+}
+
+export function buildTallyCsv(notice, classesMap, repliesArray, classFilter = 'ALL') {
+  const header = ['標準配對編號', '班別', '學號', '網上回覆結果', '最後紀錄時間', '改動次數提示', '核對備註'];
   const lines = [encodeCsvRow(header)];
 
-  const notice = Array.isArray(state?.notices)
-    ? state.notices.find((item) => item && item.id === noticeId)
-    : null;
+  const lookup = resolveClassesLookup(classesMap);
   const normalizedFilter = String(classFilter ?? 'ALL').trim().toUpperCase() || 'ALL';
-
   const targetClassIds = [];
-  if (notice && notice.hasReply) {
+
+  if (notice && notice.hasReply && Array.isArray(notice.targetClasses)) {
     if (normalizedFilter === 'ALL') {
       for (const cid of CLASS_IDS) {
-        const cfg = state?.classes?.[cid];
-        if (cfg && Array.isArray(notice.grades) && notice.grades.includes(cfg.grade)) {
+        if (notice.targetClasses.includes(cid) && lookup[cid]) {
           targetClassIds.push(cid);
         }
       }
-    } else if (state?.classes?.[normalizedFilter]) {
-      const cfg = state.classes[normalizedFilter];
-      if (Array.isArray(notice.grades) && notice.grades.includes(cfg.grade)) {
-        targetClassIds.push(normalizedFilter);
-      }
+    } else if (CLASS_ID_SET.has(normalizedFilter) && notice.targetClasses.includes(normalizedFilter) && lookup[normalizedFilter]) {
+      targetClassIds.push(normalizedFilter);
     }
   }
 
   for (const cid of targetClassIds) {
-    const tally = computeClassTally(state, noticeId, cid);
+    const tally = computeClassTally(notice, lookup[cid], repliesArray);
     for (const row of tally.rows) {
       const replyText = row.replied
-        ? sanitizeUserCsvText(row.optionLabel)
+        ? sanitizeCsvText(row.optionLabel)
         : '未見網上紀錄（請核對紙本）';
       const timeText = row.replied ? formatHkCsvTimestamp(row.updatedAtMs) : '';
       const editHint = row.multiEditWarning
@@ -741,10 +916,10 @@ export function buildTallyCsv(state, noticeId, classFilter = 'ALL') {
         : row.replied
           ? '已提交 1 次'
           : '';
-      const matchHint = row.replied
+      const verifyNote = row.replied
         ? row.multiEditWarning
           ? '請與家長或紙本回條核對'
-          : '請以標準配對編號自動對號'
+          : '已核對標準學號紀錄'
         : '紙本與網上紀錄如有出入，一律以親簽紙本為準';
 
       lines.push(
@@ -755,25 +930,11 @@ export function buildTallyCsv(state, noticeId, classFilter = 'ALL') {
           replyText,
           timeText,
           editHint,
-          matchHint,
+          verifyNote,
         ]),
       );
     }
   }
-
-  const exampleClass = normalizedFilter === 'ALL' ? '2B' : normalizedFilter;
-  const vlookupGuide = `公式參考：=IFERROR(VLOOKUP("${exampleClass}-"&TEXT(A2,"00"),$A:$D,4,FALSE),"未見網上紀錄（請核對紙本）")`;
-  lines.push(
-    encodeCsvRow([
-      '# 對號指引',
-      '',
-      '',
-      'Excel 自動對號公式（貼於學校名冊旁空白欄，免受退學刪行錯位影響）',
-      '',
-      '',
-      vlookupGuide,
-    ]),
-  );
 
   return `\uFEFF${lines.join('\r\n')}\r\n`;
 }
@@ -784,4 +945,38 @@ export function formatHkTimestamp(ms) {
     return '';
   }
   return `${parts.month}月${parts.day}日 ${parts.hour}:${parts.minute}`;
+}
+
+export function formatHkClockTime(ms) {
+  const parts = getHkDateParts(ms);
+  if (!parts) {
+    return '';
+  }
+  return `${parts.hour}:${parts.minute}:${parts.second}`;
+}
+
+export function getHkTodayIsoDate(ms = Date.now()) {
+  const parts = getHkDateParts(ms);
+  if (!parts) {
+    return '';
+  }
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+export function getNextSchoolDayIso(todayIso) {
+  const source = todayIso == null || String(todayIso).trim() === ''
+    ? getHkTodayIsoDate()
+    : String(todayIso).trim();
+  const parsed = parseIsoDateUtc(source);
+  if (!parsed) {
+    throw new RangeError(`Invalid YYYY-MM-DD todayIso: ${todayIso}`);
+  }
+  const cursor = new Date(parsed.date.getTime());
+  do {
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  } while (cursor.getUTCDay() === 0 || cursor.getUTCDay() === 6);
+  const year = String(cursor.getUTCFullYear()).padStart(4, '0');
+  const month = String(cursor.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(cursor.getUTCDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
 }

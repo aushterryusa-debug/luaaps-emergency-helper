@@ -1,8 +1,9 @@
 node_modules/
-.firebase/
-firebase-debug.log
-firebase-debug.*.log
-firestore-debug.log
-ui-debug.log
+DEMO-CODES.local.txt
+*.sqlite
+*.sqlite*
+data/
+.wrangler/
+.dev.vars
 .DS_Store
 Thumbs.db

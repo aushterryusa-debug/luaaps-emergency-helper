@@ -1,52 +1,56 @@
 import {
   SCHOOL_INFO,
   CLASS_IDS,
+  TEAM_SCOPES,
+  GRADE_LABELS,
+  DEFAULT_REGULAR_SCHEDULE,
+  classIdToGrade,
   formatSeatKey,
   getActiveSeats,
-  createInitialSeedState,
-  createCleanEmptyState,
-  resolveScheduleForGrade,
-  validateNoticeInput,
-  verifyClassCode,
-  applyReplySubmission,
+  isAllowedSchoolPdfUrl,
+  hasExternalLink,
+  formatTargetsLabel,
+  resolveScheduleForClass,
+  validateNoticePayload,
+  validateExceptionPayload,
   computeClassTally,
+  computeSchoolMatrix,
+  buildUnsignedChaseText,
   buildTallyCsv,
   formatHkTimestamp,
+  formatHkClockTime,
+  getHkTodayIsoDate,
+  getNextSchoolDayIso,
 } from './domain.js';
+import { api } from './api-client.js';
 
-import {
-  DEMO_PASSCODES,
-  CLOUD_META,
-  createAppStore,
-} from './cloud-config.js';
+const SEATS_STORAGE_KEY = 'luaaps_parent_seats_v2';
+const ACTIVE_VIEW_SESSION_KEY = 'luaaps_active_view_v2';
+const MAX_SIBLINGS = 5;
 
-const BOUND_STORAGE_KEY = 'lingsiu_bcp_bound_students_v1';
-const SAFE_SCHOOL_URL_RE = /^https:\/\/(www\.)?luaaps\.edu\.hk(\/[^\s]*)?$/;
-const EXTERNAL_LINK_RE = /(?:https?:\/\/|www\.|javascript:)/i;
-const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const GRADE_LABELS = {
-  1: '小一',
-  2: '小二',
-  3: '小三',
-  4: '小四',
-  5: '小五',
-  6: '小六',
-};
-
-const REPLY_PRESETS = {
+const REPLY_PRESETS = Object.freeze({
   yesno: ['參加活動', '不參加活動'],
   dismissal: ['已知悉並參加（家長接回）', '已知悉並參加（照搭校車）', '已知悉，不參加'],
-  attend: ['團員出席練習', '團員請假'],
-};
-
-const HK_ISO_DATE_FMT = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'Asia/Hong_Kong',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
+  attend: ['出席', '請假'],
+  ack: ['已知悉', '有疑問，請老師聯絡'],
 });
 
-const HK_DATETIME_PARTS_FMT = new Intl.DateTimeFormat('en-GB', {
+const AUDIT_ACTION_LABELS = Object.freeze({
+  system_seed: '初始化示範資料',
+  staff_login: '教職員登入',
+  notice_create: '發佈通告／功課',
+  notice_update: '修改通告／功課',
+  notice_delete: '刪除通告／功課',
+  exception_upsert: '設定特別放學日',
+  exception_delete: '刪除特別放學日',
+  settings_update: '更新學校設定',
+  class_config_update: '更新班級學號設定',
+  seat_code_reset: '單獨重設手冊碼',
+  seat_code_batch_generate: '整班重設手冊碼',
+  staff_code_reset: '重設教職員崗位碼',
+});
+
+const HK_LOCAL_INPUT_FMT = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'Asia/Hong_Kong',
   year: 'numeric',
   month: '2-digit',
@@ -56,56 +60,81 @@ const HK_DATETIME_PARTS_FMT = new Intl.DateTimeFormat('en-GB', {
   hourCycle: 'h23',
 });
 
-const store = createAppStore(() => createInitialSeedState(Date.now()));
-
-const ui = {
-  state: null,
-  activeView: 'parent',
-  selectedGrade: 2,
-  filterParentByGrade: false,
-  boundStudents: [],
-  activeStudentKey: null,
-  bindFormOpen: false,
-  draftOptionByNotice: {},
-  teacherUnlocked: false,
-  selectedTeacherClass: '2B',
-  selectedTeacherNoticeId: '',
-  adminUnlocked: false,
-  adminPasscode: '',
-  adminOptionsDraft: ['參加活動', '不參加活動'],
-  pendingDeleteNoticeId: null,
-  postWipeVisible: false,
-  logoFailed: false,
+const state = {
+  view: 'parent',
+  serverClockOffsetMs: 0,
+  publicLastSyncMs: 0,
+  staffLastSyncMs: 0,
+  settings: {
+    showLogo: true,
+    showDemoBadge: true,
+    regularSchedule: { ...DEFAULT_REGULAR_SCHEDULE },
+  },
+  classesMap: {},
+  scheduleExceptions: [],
+  publicNotices: [],
+  session: null,
+  dashboard: null,
+  parentSeats: [],
+  activeSeatKey: '',
+  parentSelectedClass: 'ALL',
+  parentFilter: 'all',
+  parentBindFormOpen: false,
+  parentRepliesBySeat: {},
+  parentDraftSelections: {},
+  parentReplyErrors: {},
+  parentInvalidatedSeats: [],
+  teacherTallyNoticeId: '',
+  adminTab: 'daily',
+  adminMatrixNoticeId: '',
+  adminMatrixSelectedClass: '',
+  adminEditingExceptionId: '',
+  activeConfirmAction: null,
+  activeSecretCopyText: '',
+  activePrintSlips: null,
   toastTimer: null,
 };
 
-function el(tag, options = {}, ...children) {
+function byId(id) {
+  return document.getElementById(id);
+}
+
+function clear(node) {
+  while (node && node.firstChild) {
+    node.removeChild(node.firstChild);
+  }
+}
+
+function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
-  if (options.className) {
-    node.className = options.className;
-  }
-  if (options.text !== undefined && options.text !== null) {
-    node.textContent = String(options.text);
-  }
-  if (options.attrs) {
-    for (const [key, value] of Object.entries(options.attrs)) {
-      if (value !== undefined && value !== null && value !== false) {
-        node.setAttribute(key, value === true ? '' : String(value));
+  for (const [key, val] of Object.entries(attrs || {})) {
+    if (val === undefined || val === null || val === false) {
+      continue;
+    }
+    if (key === 'className') {
+      node.className = String(val);
+    } else if (key === 'text') {
+      node.textContent = String(val);
+    } else if (key === 'htmlFor' || key === 'for') {
+      node.htmlFor = String(val);
+    } else if (key === 'dataset' && typeof val === 'object') {
+      for (const [dk, dv] of Object.entries(val)) {
+        if (dv !== undefined && dv !== null) {
+          node.dataset[dk] = String(dv);
+        }
       }
-    }
-  }
-  if (options.props) {
-    for (const [key, value] of Object.entries(options.props)) {
-      node[key] = value;
-    }
-  }
-  if (options.on) {
-    for (const [eventName, handler] of Object.entries(options.on)) {
-      node.addEventListener(eventName, handler);
+    } else if (key.startsWith('on') && typeof val === 'function') {
+      node.addEventListener(key.slice(2).toLowerCase(), val);
+    } else if (key === 'checked' || key === 'disabled' || key === 'hidden' || key === 'readOnly' || key === 'selected') {
+      node[key] = Boolean(val);
+    } else if (key === 'value') {
+      node.value = String(val);
+    } else {
+      node.setAttribute(key, String(val));
     }
   }
   for (const child of children.flat()) {
-    if (child === null || child === undefined || child === false) {
+    if (child === undefined || child === null || child === false) {
       continue;
     }
     if (typeof child === 'string' || typeof child === 'number') {
@@ -117,95 +146,93 @@ function el(tag, options = {}, ...children) {
   return node;
 }
 
-function byId(id) {
-  return document.getElementById(id);
+function nowServerMs() {
+  return Date.now() + state.serverClockOffsetMs;
 }
 
-function isSafeSchoolUrl(rawUrl) {
-  const url = String(rawUrl ?? '').trim();
-  if (!url || !SAFE_SCHOOL_URL_RE.test(url)) {
-    return false;
-  }
-  try {
-    const parsed = new URL(url);
-    return (
-      parsed.protocol === 'https:' &&
-      (parsed.hostname === 'luaaps.edu.hk' || parsed.hostname === 'www.luaaps.edu.hk') &&
-      parsed.username === '' &&
-      parsed.password === '' &&
-      parsed.port === ''
-    );
-  } catch {
-    return false;
+function syncServerClock(serverTimeMs, target) {
+  const num = Number(serverTimeMs);
+  if (Number.isFinite(num) && num > 0) {
+    state.serverClockOffsetMs = num - Date.now();
+    if (target === 'public') {
+      state.publicLastSyncMs = num;
+    } else if (target === 'staff') {
+      state.staffLastSyncMs = num;
+    }
   }
 }
 
-function formatGradesLabel(grades) {
-  if (!Array.isArray(grades) || grades.length === 0) {
-    return '未指定年級';
-  }
-  const sorted = [...new Set(grades.map(Number).filter((g) => g >= 1 && g <= 6))].sort((a, b) => a - b);
-  if (sorted.length === 6) {
-    return '全校（小一至小六）';
-  }
-  if (sorted.length >= 3) {
-    let contiguous = true;
-    for (let i = 1; i < sorted.length; i += 1) {
-      if (sorted[i] !== sorted[i - 1] + 1) {
-        contiguous = false;
-        break;
+function toClassesMap(raw) {
+  const map = {};
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item && item.classId) {
+        map[String(item.classId).toUpperCase()] = { ...item, classId: String(item.classId).toUpperCase() };
       }
     }
-    if (contiguous) {
-      return `${GRADE_LABELS[sorted[0]]}至${GRADE_LABELS[sorted[sorted.length - 1]]}`;
+  } else if (raw && typeof raw === 'object') {
+    for (const cid of CLASS_IDS) {
+      if (raw[cid]) {
+        map[cid] = { ...raw[cid], classId: cid };
+      }
     }
   }
-  return sorted.map((g) => GRADE_LABELS[g]).join('、');
+  return map;
 }
 
-function getHkTodayIsoDate(nowMs = Date.now()) {
-  const parts = HK_ISO_DATE_FMT.formatToParts(new Date(nowMs));
-  const map = {};
-  for (const part of parts) {
-    if (part.type !== 'literal') {
-      map[part.type] = part.value;
+function normalizeRepliesBySeat(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') {
+    return out;
+  }
+  for (const [seatKey, val] of Object.entries(raw)) {
+    if (Array.isArray(val)) {
+      const inner = {};
+      for (const rec of val) {
+        if (rec && rec.noticeId) {
+          inner[rec.noticeId] = rec;
+        }
+      }
+      out[seatKey] = inner;
+    } else if (val && typeof val === 'object') {
+      out[seatKey] = { ...val };
     }
   }
-  return `${map.year}-${map.month}-${map.day}`;
+  return out;
 }
 
-function addDaysIso(dateStr, days) {
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d + days));
-  const yy = String(dt.getUTCFullYear());
-  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
-  const dd = String(dt.getUTCDate()).padStart(2, '0');
-  return `${yy}-${mm}-${dd}`;
-}
-
-function getNextSchoolDayIso(todayIso) {
-  let cursor = addDaysIso(todayIso, 1);
-  for (let i = 0; i < 7; i += 1) {
-    const [y, m, d] = cursor.split('-').map(Number);
-    const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
-    if (dow !== 0 && dow !== 6) {
-      return cursor;
-    }
-    cursor = addDaysIso(cursor, 1);
+function showToast(message, isError = false) {
+  const box = byId('app-toast');
+  if (!box) {
+    return;
   }
-  return addDaysIso(todayIso, 1);
-}
-
-function formatIsoDateZh(dateStr) {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr ?? ''));
-  if (!match) {
-    return String(dateStr ?? '');
+  box.textContent = message;
+  box.className = isError ? 'app-toast is-error' : 'app-toast';
+  box.hidden = false;
+  if (state.toastTimer) {
+    window.clearTimeout(state.toastTimer);
   }
-  return `${Number(match[2])}月${Number(match[3])}日`;
+  state.toastTimer = window.setTimeout(() => {
+    box.hidden = true;
+  }, 4200);
 }
 
-function toHkDatetimeLocalValue(ms) {
-  const parts = HK_DATETIME_PARTS_FMT.formatToParts(new Date(ms));
+function setFormError(id, message) {
+  const node = byId(id);
+  if (!node) {
+    return;
+  }
+  if (message) {
+    node.textContent = message;
+    node.hidden = false;
+  } else {
+    node.textContent = '';
+    node.hidden = true;
+  }
+}
+
+function msToHkDatetimeLocal(ms) {
+  const parts = HK_LOCAL_INPUT_FMT.formatToParts(new Date(ms));
   const map = {};
   for (const part of parts) {
     if (part.type !== 'literal') {
@@ -215,2079 +242,2691 @@ function toHkDatetimeLocalValue(ms) {
   return `${map.year}-${map.month}-${map.day}T${map.hour}:${map.minute}`;
 }
 
-function parseHkDatetimeLocalToMs(value) {
+function hkDatetimeLocalToMs(value) {
   const trimmed = String(value ?? '').trim();
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(trimmed)) {
-    return NaN;
+    return 0;
   }
-  return Date.parse(`${trimmed}:00+08:00`);
+  const ms = Date.parse(`${trimmed}:00+08:00`);
+  return Number.isFinite(ms) ? ms : 0;
 }
 
-function generateClassCode() {
-  let code = '';
-  for (let i = 0; i < 4; i += 1) {
-    const idx = Math.floor(Math.random() * CODE_ALPHABET.length);
-    code += CODE_ALPHABET[idx];
-  }
-  return code;
+function downloadTextFile(filename, content, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = el('a', { href: url, download: filename });
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function showToast(message, isError = false) {
-  const toast = byId('app-toast');
-  if (!toast) {
-    return;
-  }
-  toast.textContent = message;
-  toast.classList.toggle('is-error', isError);
-  toast.hidden = false;
-  if (ui.toastTimer) {
-    clearTimeout(ui.toastTimer);
-  }
-  ui.toastTimer = setTimeout(() => {
-    toast.hidden = true;
-  }, 5500);
-}
-
-async function copyTextSafe(text) {
+async function copyText(text, successMsg) {
   try {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(text);
-      return true;
+    } else {
+      const area = el('textarea', { value: text });
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand('copy');
+      document.body.removeChild(area);
     }
+    showToast(successMsg);
   } catch {
-    // Fall back to temporary textarea below.
-  }
-  try {
-    const ta = el('textarea', {
-      props: { value: text },
-      attrs: { 'aria-hidden': 'true' },
-    });
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.focus();
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
+    showToast('未能自動複製，請手動選取文字複製。', true);
   }
 }
 
-function loadBoundStudents() {
+function loadParentSeatsFromStorage() {
   try {
-    const raw = window.localStorage.getItem(BOUND_STORAGE_KEY);
+    const raw = window.localStorage.getItem(SEATS_STORAGE_KEY);
     if (!raw) {
-      return { list: [], activeKey: null };
+      return;
     }
     const parsed = JSON.parse(raw);
-    const list = Array.isArray(parsed?.list)
-      ? parsed.list
-          .filter(
-            (item) =>
-              item &&
-              CLASS_IDS.includes(item.classId) &&
-              Number.isInteger(Number(item.seatNo)) &&
-              Number(item.seatNo) >= 1 &&
-              typeof item.classCode === 'string',
-          )
-          .map((item) => {
-            const seatNo = Number(item.seatNo);
-            const seatKey = formatSeatKey(item.classId, seatNo);
-            return {
-              classId: item.classId,
-              seatNo,
-              seatKey,
-              classCode: item.classCode.trim().toUpperCase(),
-            };
-          })
-      : [];
-    const activeKey = list.some((s) => s.seatKey === parsed?.activeKey)
-      ? parsed.activeKey
-      : list[0]?.seatKey ?? null;
-    return { list, activeKey };
-  } catch {
-    return { list: [], activeKey: null };
-  }
-}
-
-function saveBoundStudents() {
-  try {
-    window.localStorage.setItem(
-      BOUND_STORAGE_KEY,
-      JSON.stringify({
-        list: ui.boundStudents,
-        activeKey: ui.activeStudentKey,
-      }),
-    );
-  } catch {
-    // Ignore storage failures in restricted browser modes.
-  }
-}
-
-function getActiveBoundStudent() {
-  if (!ui.activeStudentKey) {
-    return null;
-  }
-  return ui.boundStudents.find((item) => item.seatKey === ui.activeStudentKey) ?? null;
-}
-
-function syncUrlWithView() {
-  try {
-    const url = new URL(window.location.href);
-    url.searchParams.set('view', ui.activeView);
-    if (ui.activeView === 'teacher') {
-      url.searchParams.set('class', ui.selectedTeacherClass);
-    } else {
-      url.searchParams.delete('class');
+    const list = Array.isArray(parsed?.seats) ? parsed.seats : [];
+    state.parentSeats = list
+      .filter((s) => s && typeof s.seatKey === 'string' && typeof s.seatGrant === 'string' && CLASS_IDS.includes(s.classId))
+      .slice(0, MAX_SIBLINGS)
+      .map((s) => ({
+        seatKey: s.seatKey,
+        classId: s.classId,
+        seatNo: Number(s.seatNo),
+        grade: Number(s.grade) || classIdToGrade(s.classId),
+        seatGrant: s.seatGrant,
+      }));
+    const savedActive = typeof parsed?.activeSeatKey === 'string' ? parsed.activeSeatKey : '';
+    const active = state.parentSeats.find((s) => s.seatKey === savedActive) || state.parentSeats[0] || null;
+    state.activeSeatKey = active ? active.seatKey : '';
+    if (active) {
+      state.parentSelectedClass = active.classId;
     }
-    window.history.replaceState(null, '', url.toString());
   } catch {
-    // Ignore history API restrictions.
+    state.parentSeats = [];
+    state.activeSeatKey = '';
   }
 }
 
-function setActiveView(viewName) {
-  if (!['parent', 'teacher', 'admin'].includes(viewName)) {
+function saveParentSeatsToStorage() {
+  try {
+    const payload = {
+      seats: state.parentSeats.map((s) => ({
+        seatKey: s.seatKey,
+        classId: s.classId,
+        seatNo: s.seatNo,
+        grade: s.grade,
+        seatGrant: s.seatGrant,
+      })),
+      activeSeatKey: state.activeSeatKey,
+    };
+    window.localStorage.setItem(SEATS_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
     return;
   }
-  ui.activeView = viewName;
-  syncUrlWithView();
-  renderAll();
 }
 
-function renderChrome() {
-  const state = ui.state;
-  const demoBanner = byId('demo-attribution-banner');
-  const demoGuideStrip = byId('demo-guide-strip');
-  const showDemo = Boolean(state.showDemoBadge);
+function getActiveParentSeat() {
+  return state.parentSeats.find((s) => s.seatKey === state.activeSeatKey) || state.parentSeats[0] || null;
+}
 
-  if (demoBanner) {
-    demoBanner.hidden = !showDemo;
+function saveActiveView(view) {
+  try {
+    window.sessionStorage.setItem(ACTIVE_VIEW_SESSION_KEY, view);
+  } catch {
+    return;
   }
-  if (demoGuideStrip) {
-    demoGuideStrip.hidden = !showDemo;
-  }
+}
 
+function loadSavedView() {
+  try {
+    return window.sessionStorage.getItem(ACTIVE_VIEW_SESSION_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function openConfirmModal(title, desc, okLabel, onConfirm) {
+  byId('confirm-modal-title').textContent = title;
+  byId('confirm-modal-desc').textContent = desc;
+  byId('btn-confirm-ok').textContent = okLabel || '確定執行';
+  state.activeConfirmAction = onConfirm;
+  byId('confirm-modal').hidden = false;
+}
+
+function closeConfirmModal() {
+  state.activeConfirmAction = null;
+  byId('confirm-modal').hidden = true;
+}
+
+function openOneTimeCodeModal({ title, desc, label, code }) {
+  byId('secret-modal-title').textContent = title;
+  byId('secret-modal-desc').textContent = desc;
+  const body = byId('secret-modal-body');
+  clear(body);
+  body.appendChild(
+    el(
+      'div',
+      { className: 'one-time-code-box' },
+      el('div', { className: 'field-label', text: label }),
+      el('div', { className: 'one-time-code-value', text: code }),
+    ),
+  );
+  state.activeSecretCopyText = code;
+  state.activePrintSlips = null;
+  byId('btn-secret-copy').hidden = false;
+  byId('btn-secret-print').hidden = true;
+  byId('secret-modal').hidden = false;
+}
+
+function openSlipsPreviewModal(classId, slips) {
+  byId('secret-modal-title').textContent = `${classId} 班無名手冊碼紙條（共 ${slips.length} 張）`;
+  byId('secret-modal-desc').textContent = '此批 6 位手冊碼僅顯示一次，舊碼已即時作廢。請立即列印 1 頁 A4 紙條派發，完成後按「已完成，清除畫面」。';
+  const body = byId('secret-modal-body');
+  clear(body);
+  const grid = el('div', { className: 'slips-preview-grid' });
+  for (const slip of slips) {
+    grid.appendChild(
+      el(
+        'div',
+        { className: 'slip-preview-card' },
+        el('div', { className: 'slip-preview-seat', text: slip.seatKey }),
+        el('div', { className: 'slip-preview-code', text: slip.code }),
+      ),
+    );
+  }
+  body.appendChild(grid);
+  state.activeSecretCopyText = '';
+  state.activePrintSlips = { classId, slips };
+  byId('btn-secret-copy').hidden = true;
+  byId('btn-secret-print').hidden = false;
+  byId('secret-modal').hidden = false;
+}
+
+function closeSecretModal() {
+  state.activeSecretCopyText = '';
+  state.activePrintSlips = null;
+  clear(byId('secret-modal-body'));
+  byId('secret-modal').hidden = true;
+  if (!state.session && (state.view === 'admin' || state.view === 'teacher')) {
+    saveActiveView('parent');
+    setFormError('staff-login-error', '');
+    setView('staff-login');
+    const codeInput = byId('staff-code-input');
+    if (codeInput) {
+      codeInput.focus();
+    }
+  }
+}
+
+function clearPrintMode() {
+  document.body.classList.remove('print-mode-slips', 'print-mode-handover');
+  clear(byId('print-output'));
+}
+
+function triggerPrintSlips() {
+  if (!state.activePrintSlips) {
+    return;
+  }
+  const { classId, slips } = state.activePrintSlips;
+  const output = byId('print-output');
+  clear(output);
+  output.appendChild(
+    el(
+      'div',
+      { className: 'print-slips-header' },
+      el('h1', { text: `${SCHOOL_INFO.nameZh}｜${classId} 班學生手冊 6 位家庭碼（零姓名）` }),
+      el('p', { text: `共 ${slips.length} 個有效學號・請剪開貼於對應學生手冊・查詢 ${SCHOOL_INFO.phone}` }),
+    ),
+  );
+  const grid = el('div', { className: 'print-slips-grid' });
+  for (const slip of slips) {
+    grid.appendChild(
+      el(
+        'div',
+        { className: 'print-slip-cell' },
+        el('div', { className: 'print-slip-school', text: `${SCHOOL_INFO.nameZh} 臨時校務板` }),
+        el('div', { className: 'print-slip-seat', text: `學號：${slip.seatKey}` }),
+        el('div', { className: 'print-slip-code', text: slip.code }),
+        el('div', { className: 'print-slip-note', text: '僅供簽回條・零姓名・絕不收費' }),
+      ),
+    );
+  }
+  output.appendChild(grid);
+  document.body.classList.remove('print-mode-handover');
+  document.body.classList.add('print-mode-slips');
+  window.print();
+}
+
+function triggerPrintAdminHandover() {
+  if (!state.session || state.session.role !== 'admin') {
+    return;
+  }
+  const output = byId('print-output');
+  clear(output);
+  output.appendChild(
+    el(
+      'div',
+      { className: 'print-handover-head' },
+      el('h1', { text: `${SCHOOL_INFO.nameZh}｜臨時校務板「校務處 1 頁交接單」` }),
+      el('p', { text: `適用情境：eClass 停機期間臨時校務與簡單回條・校務處電話：${SCHOOL_INFO.phone}` }),
+    ),
+  );
+  output.appendChild(
+    el(
+      'div',
+      { className: 'print-block' },
+      el('h2', { text: '一、三項絕對守則（零私隱・防詐騙）' }),
+      el(
+        'ul',
+        {},
+        el('li', { text: '本系統絕不收費、絕不收集學生姓名、電話或電郵、絕不設自由留言欄。' }),
+        el('li', { text: `通告原檔連結只限學校官網（${SCHOOL_INFO.website}），內文自動攔截外部網址。` }),
+        el('li', { text: '紙本為準：如紙本回條與網上紀錄有出入，一律以家長親簽紙本為準。' }),
+      ),
+    ),
+  );
+  output.appendChild(
+    el(
+      'div',
+      { className: 'print-block' },
+      el('h2', { text: '二、權限分工與保管原則（本紙不印出任何密碼）' }),
+      el(
+        'table',
+        { className: 'print-table' },
+        el(
+          'tbody',
+          {},
+          el('tr', {}, el('th', { text: '崗位' }), el('th', { text: '權限範圍' }), el('th', { text: '校方內部保管位置（手寫填備）' })),
+          el('tr', {}, el('td', { text: '校務處管理碼' }), el('td', { text: '發佈全校／年級／單班通告、管理 12 班及崗位碼、復常清空' }), el('td', { text: '校長／校務處主責職員（建議至少兩人分管）' })),
+          el('tr', {}, el('td', { text: '班主任崗位碼' }), el('td', { text: '只限發佈及修改本班功課／回條、點算本班、重設本班手冊碼' }), el('td', { text: '各班班主任獨立保管，離任可單獨重設' })),
+          el('tr', {}, el('td', { text: '校隊老師崗位碼' }), el('td', { text: '只限發佈所屬校隊自由報名項目及點算' }), el('td', { text: '相關負責老師保管' })),
+          el('tr', {}, el('td', { text: '學生 6 位手冊碼' }), el('td', { text: '只綁定單一學號，各家庭無法互看他人回覆' }), el('td', { text: '印製 A4 無名紙條貼入學生手冊；遺失可單獨重設' })),
+        ),
+      ),
+    ),
+  );
+  output.appendChild(
+    el(
+      'div',
+      { className: 'print-block' },
+      el('h2', { text: '三、日常操作要點' }),
+      el(
+        'ol',
+        {},
+        el('li', { text: '點按頁頂右上角「教職員入口」輸入崗位碼，系統會自動開啟對應工作台。' }),
+        el('li', { text: '校務處可於「日常運作」一屏檢視 12 班回條完成度、點按班格複製無名催交句或下載乾淨試算表（.csv）。' }),
+        el('li', { text: '修改已收家長回覆的通告時，系統會自動鎖定選項文字以免統計錯配，仍可更改標題、內文或延長截止時間。' }),
+      ),
+    ),
+  );
+  output.appendChild(
+    el(
+      'div',
+      { className: 'print-block' },
+      el('h2', { text: '四、eClass 復常退場步驟' }),
+      el(
+        'ol',
+        {},
+        el('li', { text: '下載保存各份回條試算表（.csv）及「全校完整備份（.json）」至學校內聯網。' }),
+        el('li', { text: '於「設定、派碼與復常退場」按「一鍵清空所有雲端紀錄」，二次輸入管理碼並核對歸零結果（0/0/0）。' }),
+        el('li', { text: '通知校方 IT 停用此臨時獨立代管空間，並通知家長回復使用 eClass。' }),
+      ),
+    ),
+  );
+  document.body.classList.remove('print-mode-slips');
+  document.body.classList.add('print-mode-handover');
+  window.print();
+}
+
+function renderHeaderChrome() {
   const logoImg = byId('school-logo-img');
   const logoFallback = byId('school-logo-fallback');
-  const shouldShowImg = Boolean(state.showLogo) && !ui.logoFailed;
-  if (logoImg && logoFallback) {
-    logoImg.hidden = !shouldShowImg;
-    logoFallback.hidden = shouldShowImg;
-  }
+  const demoPill = byId('demo-badge-pill');
+  const showLogo = Boolean(state.settings?.showLogo ?? true);
+  const showDemo = Boolean(state.settings?.showDemoBadge ?? true);
 
-  const stagePill = byId('header-stage-pill');
-  if (stagePill) {
-    const isStage1 = state.stage === 1;
-    stagePill.textContent = isStage1 ? '第一階段：純睇定心板' : '第二階段：12 班碼回條';
-    stagePill.classList.toggle('is-stage-1', isStage1);
+  if (showLogo && logoImg.dataset.loadFailed !== '1') {
+    logoImg.hidden = false;
+    logoFallback.hidden = true;
+  } else {
+    logoImg.hidden = true;
+    logoFallback.hidden = false;
   }
+  demoPill.hidden = !showDemo;
 
-  const demoCode2b = byId('demo-code-2b');
-  if (demoCode2b) {
-    demoCode2b.textContent = state.classes?.['2B']?.classCode ?? 'M7K4';
-  }
-  const demoTeacher = byId('demo-code-teacher');
-  if (demoTeacher) {
-    demoTeacher.textContent = DEMO_PASSCODES.teacherView;
-  }
-  const demoAdmin = byId('demo-code-admin');
-  if (demoAdmin) {
-    demoAdmin.textContent = DEMO_PASSCODES.officePublish;
-  }
-  const storageLabel = byId('demo-storage-label');
-  if (storageLabel) {
-    storageLabel.textContent = CLOUD_META.storageLabel;
-  }
+  const entryBtn = byId('btn-header-staff-entry');
+  const staffBar = byId('header-staff-bar');
+  const rolePill = byId('header-staff-role');
+  const toggleBtn = byId('btn-header-toggle-view');
 
-  const teacherHint = byId('teacher-passcode-demo-hint');
-  if (teacherHint) {
-    teacherHint.textContent = showDemo ? `示範版老師純睇碼：${DEMO_PASSCODES.teacherView}` : '';
+  if (state.session) {
+    entryBtn.hidden = true;
+    staffBar.hidden = false;
+    rolePill.textContent = state.session.label;
+    const isStaffView = state.view === 'teacher' || state.view === 'admin';
+    toggleBtn.textContent = isStaffView ? '家長主頁' : '工作台';
+  } else {
+    entryBtn.hidden = false;
+    staffBar.hidden = true;
   }
-  const adminHint = byId('admin-passcode-demo-hint');
-  if (adminHint) {
-    adminHint.textContent = showDemo ? `示範版校務處發佈碼：${DEMO_PASSCODES.officePublish}` : '';
-  }
-
-  const printTeacherCode = byId('print-teacher-code');
-  if (printTeacherCode) {
-    printTeacherCode.textContent = DEMO_PASSCODES.teacherView;
-  }
-  const printProjectId = byId('print-project-id');
-  if (printProjectId) {
-    printProjectId.textContent = CLOUD_META.projectId || '獨立靜態代管專案';
-  }
-
-  for (const btn of document.querySelectorAll('[data-nav-view]')) {
-    const isActive = btn.getAttribute('data-nav-view') === ui.activeView;
-    btn.classList.toggle('is-active', isActive);
-    if (isActive) {
-      btn.setAttribute('aria-current', 'page');
-    } else {
-      btn.removeAttribute('aria-current');
-    }
-  }
-
-  byId('view-parent').hidden = ui.activeView !== 'parent';
-  byId('view-teacher').hidden = ui.activeView !== 'teacher';
-  byId('view-admin').hidden = ui.activeView !== 'admin';
 }
 
-/* =========================================================
- * 畫面 1：家長單一主頁
- * ========================================================= */
-function renderScheduleBoard() {
-  const state = ui.state;
-  const tabsWrap = byId('schedule-grade-tabs');
-  const cardsWrap = byId('schedule-cards');
-  const upcomingBox = byId('schedule-upcoming-box');
-  if (!tabsWrap || !cardsWrap || !upcomingBox) {
-    return;
+function setView(nextView) {
+  state.view = nextView;
+  byId('view-parent').hidden = nextView !== 'parent';
+  byId('view-staff-login').hidden = nextView !== 'staff-login';
+  byId('view-teacher').hidden = nextView !== 'teacher';
+  byId('view-admin').hidden = nextView !== 'admin';
+  if (nextView === 'parent' || nextView === 'teacher' || nextView === 'admin') {
+    saveActiveView(nextView);
   }
+  renderHeaderChrome();
+}
 
-  const gradeButtons = [1, 2, 3, 4, 5, 6].map((grade) =>
-    el('button', {
-      className: `grade-tab-btn${ui.selectedGrade === grade ? ' is-active' : ''}`,
-      text: GRADE_LABELS[grade],
-      attrs: {
+function renderParentClassPills() {
+  const container = byId('parent-class-pills');
+  clear(container);
+  const options = [{ id: 'ALL', label: '全校' }, ...CLASS_IDS.map((cid) => ({ id: cid, label: cid }))];
+  for (const item of options) {
+    const active = state.parentSelectedClass === item.id;
+    container.appendChild(
+      el('button', {
         type: 'button',
-        'aria-pressed': String(ui.selectedGrade === grade),
-      },
-      on: {
-        click: () => {
-          ui.selectedGrade = grade;
+        className: active ? 'class-pill-btn is-active' : 'class-pill-btn',
+        text: item.label,
+        'aria-pressed': active ? 'true' : 'false',
+        onClick: () => {
+          state.parentSelectedClass = item.id;
           renderParentView();
         },
-      },
-    }),
-  );
-  tabsWrap.replaceChildren(...gradeButtons);
+      }),
+    );
+  }
+  byId('parent-active-class-label').textContent =
+    state.parentSelectedClass === 'ALL' ? '全校' : `${state.parentSelectedClass} 班`;
+}
 
-  const todayIso = getHkTodayIsoDate();
+function renderParentSchedule() {
+  const container = byId('schedule-cards');
+  clear(container);
+
+  const todayIso = getHkTodayIsoDate(nowServerMs());
   const nextSchoolIso = getNextSchoolDayIso(todayIso);
-  const todayPlan = resolveScheduleForGrade(state, ui.selectedGrade, todayIso);
-  const nextPlan = resolveScheduleForGrade(state, ui.selectedGrade, nextSchoolIso);
+  const classArg = state.parentSelectedClass === 'ALL' ? 'ALL' : state.parentSelectedClass;
 
-  const buildDayCard = (headingLabel, plan) => {
-    const statusBadge = plan.isException
-      ? el('span', { className: 'badge badge-exception', text: '特別放學・過日自動還原' })
-      : el('span', {
-          className: 'badge badge-neutral',
-          text: plan.isWeekend ? '週末假期' : '常規時間表',
-        });
+  const days = [
+    { heading: '今日', info: resolveScheduleForClass(state.settings, state.scheduleExceptions, classArg, todayIso) },
+    { heading: '下個上課日', info: resolveScheduleForClass(state.settings, state.scheduleExceptions, classArg, nextSchoolIso) },
+  ];
 
-    const dismissalDisplay = plan.isWeekend || plan.isException
-      ? plan.dismissalTime
-      : `放學時間：${plan.dismissalTime}`;
-
-    return el(
+  for (const day of days) {
+    const card = el(
       'div',
-      { className: `schedule-day-card${plan.isException ? ' is-exception' : ''}` },
+      { className: day.info.isException ? 'schedule-day-card is-exception' : 'schedule-day-card' },
       el(
         'div',
         { className: 'schedule-day-head' },
-        el(
-          'div',
-          {},
-          el('span', { className: 'schedule-day-label', text: `${headingLabel}（${GRADE_LABELS[ui.selectedGrade]}）` }),
-          ' ',
-          el('span', {
-            className: 'schedule-day-date',
-            text: `${formatIsoDateZh(plan.dateStr)} ${plan.weekdayLabel}`,
-          }),
-        ),
-        statusBadge,
+        el('span', { className: 'schedule-day-label', text: day.heading }),
+        el('span', { className: 'schedule-day-date', text: `${day.info.dateStr}（${day.info.weekdayLabel}）` }),
+        day.info.isException ? el('span', { className: 'badge badge-exception', text: '特別安排' }) : null,
       ),
-      el('p', { className: 'schedule-time', text: dismissalDisplay }),
-      el('p', { className: 'schedule-uniform', text: `衣著：${plan.uniform}` }),
-      plan.note ? el('p', { className: 'schedule-note', text: `備註：${plan.note}` }) : null,
+      el('p', { className: 'schedule-time', text: day.info.dismissalTime }),
+      el('p', { className: 'schedule-uniform', text: `衣著：${day.info.uniform}` }),
+      day.info.note ? el('p', { className: 'schedule-note', text: day.info.note }) : null,
     );
-  };
+    container.appendChild(card);
+  }
 
-  cardsWrap.replaceChildren(
-    buildDayCard('今日', todayPlan),
-    buildDayCard('下個上課日', nextPlan),
-  );
+  const upcomingBox = byId('schedule-upcoming-box');
+  const upcoming = state.scheduleExceptions
+    .filter((ex) => {
+      if (!ex || !ex.dateStr || ex.dateStr <= nextSchoolIso) {
+        return false;
+      }
+      const targets = Array.isArray(ex.targetClasses) ? ex.targetClasses : [];
+      if (classArg === 'ALL') {
+        return targets.includes('ALL') || CLASS_IDS.every((cid) => targets.includes(cid));
+      }
+      return targets.includes('ALL') || targets.includes(classArg);
+    })
+    .sort((a, b) => String(a.dateStr).localeCompare(String(b.dateStr)));
 
-  const upcomingExceptions = (Array.isArray(state.scheduleExceptions) ? state.scheduleExceptions : [])
-    .filter(
-      (item) =>
-        item &&
-        typeof item.dateStr === 'string' &&
-        item.dateStr >= todayIso &&
-        item.dateStr !== todayIso &&
-        item.dateStr !== nextSchoolIso &&
-        Array.isArray(item.grades) &&
-        item.grades.includes(ui.selectedGrade),
-    )
-    .sort((a, b) => a.dateStr.localeCompare(b.dateStr));
-
-  if (upcomingExceptions.length > 0) {
-    const nextEx = upcomingExceptions[0];
+  if (upcoming.length > 0) {
+    const nextEx = upcoming[0];
+    const targetLabel = formatTargetsLabel(nextEx.targetClasses);
+    upcomingBox.textContent = `特別安排預告：${nextEx.dateStr}（${targetLabel}）${nextEx.dismissalTime}・衣著：${nextEx.uniform}${nextEx.note ? `（${nextEx.note}）` : ''}`;
     upcomingBox.hidden = false;
-    upcomingBox.textContent = `特別放學日預告：${formatIsoDateZh(nextEx.dateStr)}（${nextEx.dismissalTime}・${nextEx.uniform}${nextEx.note ? `・${nextEx.note}` : ''}），屆時會自動高亮覆蓋，過日自動還原常規時間。`;
   } else {
     upcomingBox.hidden = true;
-    upcomingBox.textContent = '';
   }
 }
 
-function updateBindSeatOptions(resetCheckbox = true) {
-  const classSelect = byId('bind-class');
-  const seatSelect = byId('bind-seat');
-  const seatHint = byId('bind-seat-hint');
-  const codeHint = byId('bind-code-hint');
-  if (!classSelect || !seatSelect) {
-    return;
+function renderParentBindStrip() {
+  const alertBox = byId('parent-invalidated-alert');
+  if (state.parentInvalidatedSeats.length > 0) {
+    alertBox.textContent = `校方已重設 ${state.parentInvalidatedSeats.join('、')} 手冊碼，請輸入新手冊碼重新綁定。`;
+    alertBox.hidden = false;
+  } else {
+    alertBox.hidden = true;
   }
 
-  const classId = classSelect.value || '2B';
-  const classCfg = ui.state.classes?.[classId];
-  const activeSeats = getActiveSeats(classCfg);
-  const previousSeat = Number(seatSelect.value);
+  const chipsWrap = byId('sibling-chips');
+  const toggleBtn = byId('btn-toggle-bind-form');
+  const form = byId('bind-seat-form');
+  const cancelBtn = byId('btn-bind-cancel');
 
-  const options = activeSeats.map((seatNo) =>
-    el('option', {
-      text: `${seatNo} 號（${formatSeatKey(classId, seatNo)}）`,
-      props: { value: String(seatNo) },
+  clear(chipsWrap);
+  if (state.parentSeats.length > 0) {
+    chipsWrap.hidden = false;
+    for (const seat of state.parentSeats) {
+      const isActive = seat.seatKey === state.activeSeatKey;
+      chipsWrap.appendChild(
+        el(
+          'div',
+          { className: isActive ? 'sibling-chip-group is-active' : 'sibling-chip-group' },
+          el('button', {
+            type: 'button',
+            className: 'sibling-chip-btn',
+            text: seat.seatKey,
+            'aria-pressed': isActive ? 'true' : 'false',
+            onClick: () => {
+              state.activeSeatKey = seat.seatKey;
+              state.parentSelectedClass = seat.classId;
+              saveParentSeatsToStorage();
+              renderParentView();
+            },
+          }),
+          el('button', {
+            type: 'button',
+            className: 'sibling-remove-btn',
+            text: '×',
+            'aria-label': `移除 ${seat.seatKey}`,
+            onClick: () => {
+              state.parentSeats = state.parentSeats.filter((s) => s.seatKey !== seat.seatKey);
+              delete state.parentRepliesBySeat[seat.seatKey];
+              if (state.activeSeatKey === seat.seatKey) {
+                const fallback = state.parentSeats[0] || null;
+                state.activeSeatKey = fallback ? fallback.seatKey : '';
+                if (fallback) {
+                  state.parentSelectedClass = fallback.classId;
+                }
+              }
+              saveParentSeatsToStorage();
+              renderParentView();
+              showToast(`已於本機移除 ${seat.seatKey} 綁定。`);
+            },
+          }),
+        ),
+      );
+    }
+    toggleBtn.hidden = state.parentSeats.length >= MAX_SIBLINGS;
+    toggleBtn.textContent = state.parentBindFormOpen ? '收起輸入框' : '+ 加綁弟妹';
+    form.hidden = !state.parentBindFormOpen;
+    cancelBtn.hidden = false;
+  } else {
+    chipsWrap.hidden = true;
+    toggleBtn.hidden = true;
+    form.hidden = false;
+    cancelBtn.hidden = true;
+  }
+}
+
+function renderParentReplyBox(notice) {
+  const activeSeat = getActiveParentSeat();
+  const expired = Number(notice.deadlineMs) > 0 && nowServerMs() > Number(notice.deadlineMs);
+  const deadlineText = expired
+    ? `已於 ${formatHkTimestamp(notice.deadlineMs)} 截止（已鎖定）`
+    : `截止時間：${formatHkTimestamp(notice.deadlineMs)}`;
+
+  const box = el(
+    'div',
+    { className: 'reply-box' },
+    el(
+      'div',
+      { className: 'reply-box-header' },
+      el('span', { className: 'reply-box-title', text: activeSeat ? `頁內簽署回條（學號：${activeSeat.seatKey}）` : '頁內簽署回條' }),
+      el('span', { className: expired ? 'reply-deadline is-expired' : 'reply-deadline', text: deadlineText }),
+    ),
+  );
+
+  if (!activeSeat) {
+    box.appendChild(
+      el(
+        'div',
+        { className: 'reply-ineligible-banner' },
+        '請先於上方輸入學生手冊 6 位家庭碼綁定學號，即可直接點選確認回條。',
+      ),
+    );
+    box.appendChild(
+      el('button', {
+        type: 'button',
+        className: 'btn btn-outline btn-xs',
+        text: '前往輸入 6 位手冊碼',
+        onClick: () => {
+          state.parentBindFormOpen = true;
+          renderParentBindStrip();
+          const input = byId('bind-seat-code');
+          if (input) {
+            input.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            input.focus();
+          }
+        },
+      }),
+    );
+    return box;
+  }
+
+  const eligible = Array.isArray(notice.targetClasses) && notice.targetClasses.includes(activeSeat.classId);
+  if (!eligible) {
+    box.appendChild(
+      el('div', {
+        className: 'reply-ineligible-banner',
+        text: `此回條不適用於目前所選學號（${activeSeat.seatKey}）；如欲為另一位子女簽署，請切換上方學號。`,
+      }),
+    );
+    return box;
+  }
+
+  const seatReplies = state.parentRepliesBySeat[activeSeat.seatKey] || {};
+  const savedRecord = seatReplies[notice.id] || null;
+  const draftKey = `${activeSeat.seatKey}__${notice.id}`;
+  const selectedIndex =
+    draftKey in state.parentDraftSelections
+      ? state.parentDraftSelections[draftKey]
+      : savedRecord && Number.isInteger(savedRecord.optionIndex)
+        ? savedRecord.optionIndex
+        : -1;
+
+  if (savedRecord && Number.isInteger(savedRecord.optionIndex) && notice.options[savedRecord.optionIndex]) {
+    const editNote = savedRecord.editCount >= 2 ? `・已更新第 ${savedRecord.editCount} 次` : '';
+    box.appendChild(
+      el('div', {
+        className: 'reply-submitted-banner',
+        text: `已於 ${formatHkTimestamp(savedRecord.updatedAtMs)} 紀錄「${notice.options[savedRecord.optionIndex]}」（無須抄寫編號入手冊）${editNote}`,
+      }),
+    );
+  }
+
+  const optionsList = el('div', { className: 'reply-options-list', role: 'radiogroup', 'aria-label': `${notice.title} 回條選項` });
+  const radioName = `reply-opt-${notice.id}-${activeSeat.seatKey}`;
+
+  (notice.options || []).forEach((optLabel, idx) => {
+    const isChecked = selectedIndex === idx;
+    const radio = el('input', {
+      type: 'radio',
+      name: radioName,
+      value: String(idx),
+      checked: isChecked,
+      disabled: expired,
+      onChange: () => {
+        state.parentDraftSelections[draftKey] = idx;
+        delete state.parentReplyErrors[draftKey];
+      },
+    });
+    optionsList.appendChild(
+      el(
+        'label',
+        { className: expired ? 'reply-option-label is-disabled' : 'reply-option-label' },
+        radio,
+        el('span', { text: optLabel }),
+      ),
+    );
+  });
+  box.appendChild(optionsList);
+
+  const errMsg = state.parentReplyErrors[draftKey] || '';
+  if (errMsg) {
+    box.appendChild(el('p', { className: 'form-error', role: 'alert', text: errMsg }));
+  }
+
+  const submitBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-primary',
+    text: expired ? '已過截止時間（系統自動鎖定）' : savedRecord ? '更改並更新回條' : '確認提交回條',
+    disabled: expired,
+    onClick: async () => {
+      const chosen =
+        draftKey in state.parentDraftSelections
+          ? state.parentDraftSelections[draftKey]
+          : savedRecord && Number.isInteger(savedRecord.optionIndex)
+            ? savedRecord.optionIndex
+            : -1;
+      if (!Number.isInteger(chosen) || chosen < 0 || chosen >= (notice.options || []).length) {
+        state.parentReplyErrors[draftKey] = '請先點選其中一個回條選項。';
+        renderParentNotices();
+        return;
+      }
+      delete state.parentReplyErrors[draftKey];
+      submitBtn.disabled = true;
+      submitBtn.textContent = '正在傳送至學校系統…';
+      try {
+        const res = await api.submitReply({
+          seatGrant: activeSeat.seatGrant,
+          noticeId: notice.id,
+          optionIndex: chosen,
+        });
+        syncServerClock(res.serverTimeMs, 'public');
+        if (!state.parentRepliesBySeat[activeSeat.seatKey]) {
+          state.parentRepliesBySeat[activeSeat.seatKey] = {};
+        }
+        state.parentRepliesBySeat[activeSeat.seatKey][notice.id] = res.record;
+        state.parentDraftSelections[draftKey] = res.record.optionIndex;
+        renderParentNotices();
+        showToast(`已成功紀錄 ${activeSeat.seatKey} 的回條選擇。`);
+      } catch (err) {
+        if (err && err.status === 401) {
+          await refreshParentMyReplies();
+          state.parentReplyErrors[draftKey] = err.message || '此學號手冊碼已失效或已被校方重設，請重新綁定新手冊碼。';
+        } else {
+          state.parentReplyErrors[draftKey] = `${err?.message || '提交失敗'}（未能寫入學校紀錄，請檢查網絡後重試，或改交親簽紙本回條）`;
+        }
+        renderParentView();
+      }
+    },
+  });
+  box.appendChild(submitBtn);
+  box.appendChild(
+    el('p', {
+      className: 'reply-privacy-note',
+      text: `溫馨提示：本頁不設留言欄；如有食物敏感、服藥指示或特別接送叮囑，請寫於學生手冊或致電校務處 ${SCHOOL_INFO.phone}。`,
     }),
   );
-  seatSelect.replaceChildren(...options);
-
-  if (activeSeats.includes(previousSeat)) {
-    seatSelect.value = String(previousSeat);
-  } else if (classId === '2B' && activeSeats.includes(15)) {
-    seatSelect.value = '15';
-  } else if (activeSeats.length > 0) {
-    seatSelect.value = String(activeSeats[0]);
-  }
-
-  if (seatHint && classCfg) {
-    const skipped = Array.isArray(classCfg.skipSeats) && classCfg.skipSeats.length > 0
-      ? `（已自動跳過退學空號：${classCfg.skipSeats.join('、')} 號）`
-      : '';
-    seatHint.textContent = `有效學號 1–${classCfg.maxSeat} 號，共 ${activeSeats.length} 人${skipped}`;
-  }
-
-  if (codeHint) {
-    if (ui.state.showDemoBadge && classCfg?.classCode) {
-      codeHint.textContent = `示範用 ${classId} 班碼：${classCfg.classCode}`;
-    } else {
-      codeHint.textContent = '請輸入班主任於班群公佈的 4 位英文數字班碼';
-    }
-  }
-
-  updateBindConfirmationLabel(resetCheckbox);
+  return box;
 }
 
-function updateBindConfirmationLabel(resetCheckbox = false) {
-  const classSelect = byId('bind-class');
-  const seatSelect = byId('bind-seat');
-  const confirmText = byId('bind-confirm-text');
-  const confirmCheck = byId('bind-confirm-check');
-  if (!classSelect || !seatSelect || !confirmText) {
+function renderParentNotices() {
+  const syncEl = byId('parent-sync-time');
+  syncEl.textContent = state.publicLastSyncMs ? formatHkClockTime(state.publicLastSyncMs) : '尚未同步';
+
+  for (const btn of document.querySelectorAll('[data-parent-filter]')) {
+    const active = btn.dataset.parentFilter === state.parentFilter;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+
+  const list = byId('parent-notices-list');
+  clear(list);
+
+  const filtered = state.publicNotices
+    .filter((n) => {
+      if (state.parentSelectedClass !== 'ALL') {
+        if (!Array.isArray(n.targetClasses) || !n.targetClasses.includes(state.parentSelectedClass)) {
+          return false;
+        }
+      }
+      if (state.parentFilter === 'reply') {
+        return Boolean(n.hasReply);
+      }
+      if (state.parentFilter === 'homework') {
+        return n.category === 'homework';
+      }
+      return true;
+    })
+    .sort((a, b) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0));
+
+  if (filtered.length === 0) {
+    list.appendChild(
+      el('div', {
+        className: 'empty-state',
+        text: '目前所選條件下暫無校務通告或功課提醒。',
+      }),
+    );
     return;
   }
-  const classId = classSelect.value || '2B';
-  const seatNo = Number(seatSelect.value);
-  if (Number.isInteger(seatNo) && seatNo >= 1) {
-    confirmText.textContent = `我已核對並確認：你所選學號係 ${classId} 班 ${seatNo} 號`;
-  } else {
-    confirmText.textContent = '我已核對並確認所選班別與學號無誤';
-  }
-  if (resetCheckbox && confirmCheck) {
-    confirmCheck.checked = false;
+
+  for (const notice of filtered) {
+    const isHomework = notice.category === 'homework';
+    const targetLabel = formatTargetsLabel(notice.targetClasses, notice.teamScope);
+    const expired = Boolean(notice.hasReply && Number(notice.deadlineMs) > 0 && nowServerMs() > Number(notice.deadlineMs));
+    const badges = el(
+      'div',
+      { className: 'badge-row' },
+      el('span', { className: isHomework ? 'badge badge-homework' : 'badge badge-notice', text: isHomework ? '功課・帶備提醒' : '校務通告' }),
+      targetLabel ? el('span', { className: 'badge badge-grade', text: targetLabel }) : null,
+      notice.hasReply
+        ? el('span', {
+            className: notice.replyMode === 'opt_in' ? 'badge badge-optin' : 'badge badge-reply',
+            text: notice.replyMode === 'opt_in' ? '自由報名回條' : '需簽回條',
+          })
+        : null,
+      expired ? el('span', { className: 'badge badge-locked', text: '已截止' }) : null,
+    );
+
+    const editedText =
+      Number(notice.updatedAtMs) > Number(notice.createdAtMs) + 60000
+        ? `（修訂於 ${formatHkTimestamp(notice.updatedAtMs)}）`
+        : '';
+    const metaLine = el('p', {
+      className: 'notice-meta-line',
+      text: `發佈單位：${notice.authorLabel || '校務處'}・發佈時間：${formatHkTimestamp(notice.createdAtMs)}${editedText}`,
+    });
+
+    const card = el(
+      'article',
+      { className: isHomework ? 'notice-card is-homework' : 'notice-card' },
+      badges,
+      el('h3', { className: 'notice-title', text: notice.title }),
+      metaLine,
+      notice.bodyText ? el('p', { className: 'notice-body', text: notice.bodyText }) : null,
+    );
+
+    if (notice.pdfUrl && isAllowedSchoolPdfUrl(notice.pdfUrl)) {
+      card.appendChild(
+        el(
+          'div',
+          { className: 'notice-pdf-row' },
+          el('a', {
+            className: 'btn btn-outline btn-xs',
+            href: notice.pdfUrl,
+            target: '_blank',
+            rel: 'noopener noreferrer',
+            text: '查看學校官網通告原檔',
+          }),
+        ),
+      );
+    }
+
+    if (notice.hasReply) {
+      card.appendChild(renderParentReplyBox(notice));
+    }
+
+    list.appendChild(card);
   }
 }
 
-function renderSiblingToolbar() {
-  const card = byId('sibling-toolbar-card');
-  const chipsWrap = byId('sibling-chips');
-  const form = byId('bind-student-form');
-  const classSelect = byId('bind-class');
-  if (!card || !chipsWrap || !form || !classSelect) {
+function renderParentView() {
+  renderParentClassPills();
+  renderParentSchedule();
+  renderParentBindStrip();
+  renderParentNotices();
+}
+
+async function refreshPublicData() {
+  const data = await api.getPublic();
+  syncServerClock(data.serverTimeMs, 'public');
+  if (data.settings) {
+    state.settings = {
+      showLogo: Boolean(data.settings.showLogo),
+      showDemoBadge: Boolean(data.settings.showDemoBadge),
+      regularSchedule: {
+        ...DEFAULT_REGULAR_SCHEDULE,
+        ...(data.settings.regularSchedule || {}),
+      },
+    };
+  }
+  state.classesMap = toClassesMap(data.classes);
+  state.scheduleExceptions = Array.isArray(data.scheduleExceptions) ? data.scheduleExceptions : [];
+  state.publicNotices = Array.isArray(data.notices) ? data.notices : [];
+  renderHeaderChrome();
+}
+
+async function refreshParentMyReplies() {
+  if (state.parentSeats.length === 0) {
+    state.parentRepliesBySeat = {};
     return;
   }
-
-  if (ui.state.stage !== 2) {
-    card.hidden = true;
-    return;
-  }
-  card.hidden = false;
-
-  if (classSelect.options.length === 0) {
-    const classOpts = CLASS_IDS.map((cid) =>
-      el('option', {
-        text: `${cid} 班（${GRADE_LABELS[ui.state.classes[cid]?.grade ?? 1]}）`,
-        props: { value: cid },
-      }),
-    );
-    classSelect.replaceChildren(...classOpts);
-    classSelect.value = '2B';
-    updateBindSeatOptions();
-  } else {
-    const selectedClass = classSelect.value || '2B';
-    const selectedSeat = byId('bind-seat')?.value;
-    updateBindSeatOptions(false);
-    const seatStillValid = Boolean(
-      selectedSeat && [...byId('bind-seat').options].some((o) => o.value === selectedSeat),
-    );
-    if (seatStillValid) {
-      byId('bind-seat').value = selectedSeat;
-      updateBindConfirmationLabel(false);
-    } else if (selectedSeat) {
-      updateBindConfirmationLabel(true);
+  const grants = state.parentSeats.map((s) => s.seatGrant);
+  const res = await api.getMyReplies({ seatGrants: grants });
+  syncServerClock(res.serverTimeMs, 'public');
+  const invalidated = Array.isArray(res.invalidatedSeatKeys) ? res.invalidatedSeatKeys : [];
+  if (invalidated.length > 0) {
+    state.parentInvalidatedSeats = invalidated;
+    const badSet = new Set(invalidated);
+    state.parentSeats = state.parentSeats.filter((s) => !badSet.has(s.seatKey));
+    if (badSet.has(state.activeSeatKey)) {
+      const next = state.parentSeats[0] || null;
+      state.activeSeatKey = next ? next.seatKey : '';
     }
-    classSelect.value = selectedClass;
+    saveParentSeatsToStorage();
   }
+  state.parentRepliesBySeat = normalizeRepliesBySeat(res.repliesBySeat);
+}
 
-  if (ui.boundStudents.length === 0) {
-    chipsWrap.replaceChildren(
-      el('span', {
-        className: 'field-hint',
-        text: '尚未綁定任何學號；請填寫下方 3 格完成綁定，即可直接於通告下方一撳簽回條。',
+function buildClassCheckGrid(containerId, checkboxClass, defaultChecked = true) {
+  const grid = byId(containerId);
+  clear(grid);
+  for (const cid of CLASS_IDS) {
+    grid.appendChild(
+      el(
+        'label',
+        { className: 'check-pill' },
+        el('input', { type: 'checkbox', className: checkboxClass, value: cid, checked: defaultChecked }),
+        el('span', { text: cid }),
+      ),
+    );
+  }
+}
+
+function buildGradeQuickButtons(containerId, checkboxClass) {
+  const wrap = byId(containerId);
+  clear(wrap);
+  for (let grade = 1; grade <= 6; grade += 1) {
+    wrap.appendChild(
+      el('button', {
+        type: 'button',
+        className: 'btn btn-outline btn-xs',
+        text: GRADE_LABELS[grade],
+        onClick: () => {
+          const boxes = [...document.querySelectorAll(`.${checkboxClass}`)].filter(
+            (cb) => classIdToGrade(cb.value) === grade,
+          );
+          const allChecked = boxes.every((cb) => cb.checked);
+          for (const cb of boxes) {
+            cb.checked = !allChecked;
+          }
+        },
       }),
     );
-  } else {
-    const chipNodes = ui.boundStudents.map((student) => {
-      const isActive = student.seatKey === ui.activeStudentKey;
-      return el(
+  }
+}
+
+function getCheckedClasses(checkboxClass) {
+  return [...document.querySelectorAll(`.${checkboxClass}`)]
+    .filter((cb) => cb.checked)
+    .map((cb) => cb.value);
+}
+
+function setCheckedClasses(checkboxClass, classIds) {
+  const allFlag = Array.isArray(classIds) && classIds.includes('ALL');
+  const set = new Set(allFlag ? CLASS_IDS : (classIds || []));
+  for (const cb of document.querySelectorAll(`.${checkboxClass}`)) {
+    cb.checked = set.has(cb.value);
+  }
+}
+
+function createNoticeFormController(prefix) {
+  const ctrl = {
+    editingNotice: null,
+    editingReplyCount: 0,
+    options: ['', ''],
+
+    isLocked() {
+      return Boolean(this.editingNotice && this.editingReplyCount > 0);
+    },
+
+    getHasReply() {
+      return byId(`${prefix}-has-reply-yes`).checked;
+    },
+
+    setHasReply(flag) {
+      byId(`${prefix}-has-reply-yes`).checked = Boolean(flag);
+      byId(`${prefix}-has-reply-no`).checked = !flag;
+      byId(`${prefix}-reply-config`).hidden = !flag;
+      if (flag && !byId(`${prefix}-notice-deadline`).value) {
+        byId(`${prefix}-notice-deadline`).value = msToHkDatetimeLocal(nowServerMs() + 48 * 3600 * 1000);
+      }
+      this.renderOptions();
+    },
+
+    renderOptions() {
+      const list = byId(`${prefix}-options-list`);
+      clear(list);
+      const locked = this.isLocked();
+      while (this.options.length < 2) {
+        this.options.push('');
+      }
+      this.options.forEach((val, idx) => {
+        const input = el('input', {
+          type: 'text',
+          className: 'field-control',
+          maxLength: '40',
+          value: val,
+          placeholder: `選項 ${idx + 1}（最多 40 字）`,
+          disabled: locked,
+          readOnly: locked,
+          onInput: (ev) => {
+            this.options[idx] = ev.target.value;
+          },
+        });
+        const removeBtn =
+          !locked && this.options.length > 2
+            ? el('button', {
+                type: 'button',
+                className: 'btn btn-ghost btn-xs',
+                text: '移除',
+                onClick: () => {
+                  this.options.splice(idx, 1);
+                  this.renderOptions();
+                },
+              })
+            : null;
+        list.appendChild(el('div', { className: 'option-editor-row' }, input, removeBtn));
+      });
+      byId(`btn-${prefix}-add-option`).hidden = locked || this.options.length >= 4;
+    },
+
+    applyLockState() {
+      const locked = this.isLocked();
+      const lockNote = byId(`${prefix}-reply-lock-note`);
+      if (locked) {
+        lockNote.textContent = `此項目已有 ${this.editingReplyCount} 份家長回條，回條選項已鎖定以防錯配；您仍可修改標題、內文、官網連結或延長截止時間。`;
+        lockNote.hidden = false;
+      } else {
+        lockNote.hidden = true;
+      }
+      byId(`${prefix}-has-reply-no`).disabled = locked;
+      byId(`${prefix}-has-reply-yes`).disabled = locked;
+      const modeSelect = byId(`${prefix}-reply-mode`);
+      if (modeSelect) {
+        const isTeamTeacher =
+          prefix === 'teacher' &&
+          state.session &&
+          TEAM_SCOPES.some((t) => t.scopeId === state.session.scope);
+        modeSelect.disabled = locked || isTeamTeacher;
+      }
+      const presets = byId(`${prefix}-presets-row`);
+      if (presets) {
+        presets.hidden = locked;
+      }
+      this.renderOptions();
+    },
+
+    reset() {
+      this.editingNotice = null;
+      this.editingReplyCount = 0;
+      this.options = ['參加活動', '不參加活動'];
+      byId(`${prefix}-edit-banner`).hidden = true;
+      byId(`${prefix}-notice-title`).value = '';
+      byId(`${prefix}-notice-body`).value = '';
+      byId(`${prefix}-notice-pdf`).value = '';
+      setFormError(`${prefix}-body-error`, '');
+      setFormError(`${prefix}-pdf-error`, '');
+      setFormError(`${prefix}-notice-error`, '');
+
+      if (prefix === 'teacher') {
+        byId('teacher-cat-homework').checked = true;
+        byId('teacher-cat-notice').checked = false;
+        const isTeam = state.session && TEAM_SCOPES.some((t) => t.scopeId === state.session.scope);
+        byId('teacher-reply-mode').value = isTeam ? 'opt_in' : 'mandatory';
+        setCheckedClasses('teacher-team-class-cb', CLASS_IDS);
+      } else {
+        byId('admin-cat-notice').checked = true;
+        byId('admin-cat-homework').checked = false;
+        byId('admin-reply-mode').value = 'mandatory';
+        byId('admin-team-scope').value = '';
+        setCheckedClasses('admin-notice-class-cb', CLASS_IDS);
+      }
+      byId(`${prefix}-notice-deadline`).value = msToHkDatetimeLocal(nowServerMs() + 48 * 3600 * 1000);
+      this.setHasReply(false);
+      byId(`btn-${prefix}-submit-notice`).textContent = prefix === 'teacher' ? '立即發佈' : '立即發佈通告';
+      this.applyLockState();
+    },
+
+    loadForEdit(notice, replyCount) {
+      this.editingNotice = notice;
+      this.editingReplyCount = replyCount;
+      this.options = Array.isArray(notice.options) && notice.options.length >= 2 ? [...notice.options] : ['參加活動', '不參加活動'];
+
+      byId(`${prefix}-edit-banner-text`).textContent = `現正修改：「${notice.title}」（保留已收集的 ${replyCount} 份家長回條）`;
+      byId(`${prefix}-edit-banner`).hidden = false;
+
+      const isHw = notice.category === 'homework';
+      byId(`${prefix}-cat-homework`).checked = isHw;
+      byId(`${prefix}-cat-notice`).checked = !isHw;
+      byId(`${prefix}-notice-title`).value = notice.title || '';
+      byId(`${prefix}-notice-body`).value = notice.bodyText || '';
+      byId(`${prefix}-notice-pdf`).value = notice.pdfUrl || '';
+      setFormError(`${prefix}-body-error`, '');
+      setFormError(`${prefix}-pdf-error`, '');
+      setFormError(`${prefix}-notice-error`, '');
+
+      if (prefix === 'teacher') {
+        if (state.session && TEAM_SCOPES.some((t) => t.scopeId === state.session.scope)) {
+          setCheckedClasses('teacher-team-class-cb', notice.targetClasses);
+        }
+      } else {
+        setCheckedClasses('admin-notice-class-cb', notice.targetClasses);
+        byId('admin-team-scope').value = notice.teamScope || '';
+      }
+
+      if (notice.hasReply) {
+        byId(`${prefix}-reply-mode`).value = notice.replyMode === 'opt_in' ? 'opt_in' : 'mandatory';
+        byId(`${prefix}-notice-deadline`).value =
+          Number(notice.deadlineMs) > 0
+            ? msToHkDatetimeLocal(notice.deadlineMs)
+            : msToHkDatetimeLocal(nowServerMs() + 48 * 3600 * 1000);
+      }
+      this.setHasReply(Boolean(notice.hasReply));
+      byId(`btn-${prefix}-submit-notice`).textContent = '儲存修改（保留回條）';
+      this.applyLockState();
+      byId(`${prefix}-notice-form`).scrollIntoView({ behavior: 'smooth', block: 'start' });
+    },
+
+    bindEvents() {
+      byId(`${prefix}-has-reply-no`).addEventListener('change', () => {
+        if (!this.isLocked()) {
+          this.setHasReply(false);
+        }
+      });
+      byId(`${prefix}-has-reply-yes`).addEventListener('change', () => {
+        if (!this.isLocked()) {
+          this.setHasReply(true);
+        }
+      });
+      byId(`btn-${prefix}-add-option`).addEventListener('click', () => {
+        if (!this.isLocked() && this.options.length < 4) {
+          this.options.push('');
+          this.renderOptions();
+        }
+      });
+      byId(`${prefix}-notice-body`).addEventListener('input', (ev) => {
+        setFormError(
+          `${prefix}-body-error`,
+          hasExternalLink(ev.target.value) ? '為防詐騙，純文字內容不可貼上外部網址或連結。' : '',
+        );
+      });
+      byId(`${prefix}-notice-pdf`).addEventListener('input', (ev) => {
+        const val = ev.target.value.trim();
+        setFormError(
+          `${prefix}-pdf-error`,
+          val && !isAllowedSchoolPdfUrl(val) ? '官網連結只限 https://www.luaaps.edu.hk/ 開頭。' : '',
+        );
+      });
+      for (const btn of document.querySelectorAll(`[data-${prefix}-preset]`)) {
+        btn.addEventListener('click', () => {
+          if (this.isLocked()) {
+            return;
+          }
+          const presetKey = btn.dataset[`${prefix}Preset`];
+          if (REPLY_PRESETS[presetKey]) {
+            this.options = [...REPLY_PRESETS[presetKey]];
+            this.renderOptions();
+          }
+        });
+      }
+      if (prefix === 'teacher') {
+        byId('teacher-cat-homework').addEventListener('change', () => {
+          if (!this.editingNotice && byId('teacher-cat-homework').checked) {
+            this.setHasReply(false);
+          }
+        });
+      }
+      byId(`btn-${prefix}-cancel-edit`).addEventListener('click', () => this.reset());
+      byId(`btn-${prefix}-reset-form`).addEventListener('click', () => this.reset());
+
+      byId(`${prefix}-notice-form`).addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        if (!state.session) {
+          return;
+        }
+        setFormError(`${prefix}-notice-error`, '');
+
+        const locked = this.isLocked();
+        const isTeamTeacher =
+          prefix === 'teacher' && TEAM_SCOPES.some((t) => t.scopeId === state.session.scope);
+        const targetClasses =
+          prefix === 'teacher'
+            ? isTeamTeacher
+              ? getCheckedClasses('teacher-team-class-cb')
+              : [state.session.scope]
+            : getCheckedClasses('admin-notice-class-cb');
+
+        const teamScope =
+          prefix === 'teacher'
+            ? isTeamTeacher
+              ? state.session.scope
+              : ''
+            : byId('admin-team-scope').value;
+
+        const hasReply = locked ? Boolean(this.editingNotice.hasReply) : this.getHasReply();
+        const replyMode = locked
+          ? this.editingNotice.replyMode
+          : hasReply
+            ? isTeamTeacher
+              ? 'opt_in'
+              : byId(`${prefix}-reply-mode`).value
+            : 'none';
+        const options = locked
+          ? [...(this.editingNotice.options || [])]
+          : hasReply
+            ? this.options.map((o) => o.trim()).filter(Boolean)
+            : [];
+        const deadlineMs = hasReply ? hkDatetimeLocalToMs(byId(`${prefix}-notice-deadline`).value) : 0;
+
+        const payload = {
+          category: byId(`${prefix}-cat-homework`).checked ? 'homework' : 'notice',
+          title: byId(`${prefix}-notice-title`).value.trim(),
+          bodyText: byId(`${prefix}-notice-body`).value.trim(),
+          pdfUrl: byId(`${prefix}-notice-pdf`).value.trim(),
+          targetClasses,
+          teamScope,
+          hasReply,
+          replyMode,
+          options,
+          deadlineMs,
+          archived: this.editingNotice ? Boolean(this.editingNotice.archived) : false,
+        };
+
+        const check = validateNoticePayload(payload, {
+          actorRole: state.session.role,
+          actorScope: state.session.scope,
+          actorLabel: state.session.label,
+          existingNotice: this.editingNotice,
+          existingReplyCount: this.editingReplyCount,
+          nowMs: nowServerMs(),
+        });
+        if (!check.ok) {
+          setFormError(`${prefix}-notice-error`, check.error);
+          return;
+        }
+
+        const submitBtn = byId(`btn-${prefix}-submit-notice`);
+        submitBtn.disabled = true;
+        try {
+          if (this.editingNotice) {
+            await api.updateNotice(this.editingNotice.id, payload);
+            showToast('已儲存修改，原有家長回條完整保留。');
+          } else {
+            await api.createNotice(payload);
+            showToast('已發佈至家長主頁。');
+          }
+          this.reset();
+          await Promise.all([refreshStaffDashboard(), refreshPublicData()]);
+          renderActiveStaffView();
+        } catch (err) {
+          setFormError(`${prefix}-notice-error`, err?.message || '儲存失敗，請重試。');
+        } finally {
+          submitBtn.disabled = false;
+        }
+      });
+    },
+  };
+  return ctrl;
+}
+
+const teacherFormCtrl = createNoticeFormController('teacher');
+const adminFormCtrl = createNoticeFormController('admin');
+
+function countRepliesForNotice(noticeId) {
+  const replies = Array.isArray(state.dashboard?.replies) ? state.dashboard.replies : [];
+  let count = 0;
+  for (const r of replies) {
+    if (r && r.noticeId === noticeId) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function renderTallyBlock({ notice, classConfig, classesMap, replies, allowClassCsv }) {
+  const tally = computeClassTally(notice, classConfig, replies);
+  const stack = el('div', { className: 'tally-stack' });
+
+  stack.appendChild(
+    el('div', {
+      className: 'info-banner info-banner-paper',
+      text: '紙本為準原則：如家長親簽紙本回條與網上紀錄有出入，一律以親簽紙本為準。',
+    }),
+  );
+
+  stack.appendChild(
+    el(
+      'div',
+      { className: 'kpi-grid' },
+      el('div', { className: 'kpi-card' }, el('div', { className: 'kpi-label', text: '有效人數（已扣空號）' }), el('div', { className: 'kpi-value', text: String(tally.activeSeatCount) })),
+      el('div', { className: 'kpi-card' }, el('div', { className: 'kpi-label', text: '已覆人數' }), el('div', { className: 'kpi-value is-forest', text: String(tally.repliedCount) })),
+      el(
         'div',
-        { className: `sibling-chip-group${isActive ? ' is-active' : ''}` },
-        el('button', {
-          className: 'sibling-chip-btn',
-          text: student.seatKey,
-          attrs: {
-            type: 'button',
-            'aria-pressed': String(isActive),
-          },
-          on: {
-            click: () => {
-              ui.activeStudentKey = student.seatKey;
-              const cls = ui.state.classes?.[student.classId];
-              if (cls?.grade) {
-                ui.selectedGrade = cls.grade;
-              }
-              saveBoundStudents();
-              renderParentView();
-            },
-          },
+        { className: 'kpi-card' },
+        el('div', { className: 'kpi-label', text: tally.replyMode === 'opt_in' ? '模式' : '未見網上紀錄' }),
+        el('div', {
+          className: tally.replyMode === 'opt_in' ? 'kpi-value' : 'kpi-value is-crimson',
+          text: tally.replyMode === 'opt_in' ? '自由報名' : String(tally.unsignedSeats.length),
         }),
+      ),
+      el('div', { className: 'kpi-card' }, el('div', { className: 'kpi-label', text: '多次改動需核對' }), el('div', { className: 'kpi-value is-amber', text: String(tally.multiEditCount) })),
+    ),
+  );
+
+  const optionList = el('div', { className: 'option-summary-list' });
+  for (const opt of tally.optionCounts) {
+    optionList.appendChild(
+      el(
+        'div',
+        { className: 'option-summary-item' },
+        el('span', { text: opt.label }),
+        el('span', { className: 'option-count-pill', text: `${opt.count} 人` }),
+      ),
+    );
+  }
+  stack.appendChild(optionList);
+
+  if (tally.replyMode === 'mandatory') {
+    const unsignedPanel = el('div', { className: 'card card-compact' });
+    unsignedPanel.appendChild(
+      el('strong', {
+        text:
+          tally.unsignedSeats.length > 0
+            ? `${classConfig.classId} 班未見網上紀錄學號（${tally.unsignedSeats.length} 人）`
+            : `${classConfig.classId} 班全部有效學號均已有網上紀錄`,
+      }),
+    );
+    if (tally.unsignedSeats.length > 0) {
+      const chips = el('div', { className: 'unsigned-chips' });
+      for (const seatNo of tally.unsignedSeats) {
+        chips.appendChild(el('span', { className: 'unsigned-chip', text: `${seatNo} 號` }));
+      }
+      unsignedPanel.appendChild(chips);
+    }
+    const actionRow = el('div', { className: 'form-actions mt-sm' });
+    actionRow.appendChild(
+      el('button', {
+        type: 'button',
+        className: 'btn btn-outline btn-xs',
+        text: '一鍵複製未交學號催交句（零姓名）',
+        onClick: () => {
+          const msg = buildUnsignedChaseText(notice.title, classConfig.classId, tally.unsignedSeats);
+          copyText(msg, '已複製零姓名催交句，可直接貼到班群。');
+        },
+      }),
+    );
+    if (allowClassCsv) {
+      actionRow.appendChild(
         el('button', {
-          className: 'sibling-remove-btn',
-          text: '×',
-          attrs: {
-            type: 'button',
-            'aria-label': `移除已綁定學號 ${student.seatKey}`,
-            title: `移除 ${student.seatKey}`,
-          },
-          on: {
-            click: () => {
-              ui.boundStudents = ui.boundStudents.filter((s) => s.seatKey !== student.seatKey);
-              if (ui.activeStudentKey === student.seatKey) {
-                ui.activeStudentKey = ui.boundStudents[0]?.seatKey ?? null;
-              }
-              if (ui.boundStudents.length === 0) {
-                ui.bindFormOpen = true;
-              }
-              saveBoundStudents();
-              showToast(`已移除學號 ${student.seatKey}`);
-              renderParentView();
-            },
+          type: 'button',
+          className: 'btn btn-forest btn-xs',
+          text: `下載 ${classConfig.classId} 班乾淨對號試算表 (.csv)`,
+          onClick: () => {
+            const csv = buildTallyCsv(notice, classesMap, replies, classConfig.classId);
+            downloadTextFile(`luaaps-${classConfig.classId}-${notice.id}.csv`, csv, 'text/csv;charset=utf-8');
           },
         }),
       );
-    });
-    chipsWrap.replaceChildren(...chipNodes);
-  }
-
-  const shouldShowForm = ui.bindFormOpen || ui.boundStudents.length === 0;
-  form.hidden = !shouldShowForm;
-  const cancelBtn = byId('btn-cancel-bind');
-  if (cancelBtn) {
-    cancelBtn.hidden = ui.boundStudents.length === 0;
-  }
-}
-
-function buildParentReplyBox(notice) {
-  const state = ui.state;
-  const nowMs = Date.now();
-  const isExpired = !Number.isFinite(notice.deadlineMs) || nowMs > notice.deadlineMs;
-  const activeStudent = getActiveBoundStudent();
-
-  const headerRow = el(
-    'div',
-    { className: 'reply-box-header' },
-    el('span', {
-      className: 'reply-box-title',
-      text: activeStudent ? `頁內簽署回條（目前學號：${activeStudent.seatKey}）` : '頁內簽署回條',
-    }),
-    el('span', {
-      className: `reply-deadline${isExpired ? ' is-expired' : ''}`,
-      text: isExpired
-        ? `已過截止時間（${formatHkTimestamp(notice.deadlineMs)}），按鈕已自動鎖定`
-        : `截止時間：${formatHkTimestamp(notice.deadlineMs)}`,
-    }),
-  );
-
-  if (!activeStudent) {
-    return el(
-      'div',
-      { className: 'reply-box' },
-      headerRow,
-      el('div', {
-        className: 'reply-ineligible-banner',
-        text: '請先於上方「我的子女學號」綁定班別、學號及 4 位班碼，即可直接於此處一撳簽署回條。',
-      }),
+    }
+    unsignedPanel.appendChild(actionRow);
+    stack.appendChild(unsignedPanel);
+  } else if (allowClassCsv) {
+    stack.appendChild(
       el(
         'div',
         { className: 'form-actions' },
         el('button', {
-          className: 'btn btn-primary',
-          text: '前往綁定學號',
-          attrs: { type: 'button' },
-          on: {
-            click: () => {
-              ui.bindFormOpen = true;
-              renderSiblingToolbar();
-              byId('sibling-toolbar-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-              byId('bind-code')?.focus();
-            },
+          type: 'button',
+          className: 'btn btn-forest btn-xs',
+          text: `下載 ${classConfig.classId} 班乾淨對號試算表 (.csv)`,
+          onClick: () => {
+            const csv = buildTallyCsv(notice, classesMap, replies, classConfig.classId);
+            downloadTextFile(`luaaps-${classConfig.classId}-${notice.id}.csv`, csv, 'text/csv;charset=utf-8');
           },
         }),
       ),
     );
   }
 
-  const classCfg = state.classes?.[activeStudent.classId];
-  const gradeAllowed = Boolean(classCfg && Array.isArray(notice.grades) && notice.grades.includes(classCfg.grade));
-  const seatActive = Boolean(classCfg && getActiveSeats(classCfg).includes(activeStudent.seatNo));
-  const codeStillValid = verifyClassCode(state, activeStudent.classId, activeStudent.classCode);
-
-  const replyKey = `${notice.id}__${activeStudent.seatKey}`;
-  const existingReply = state.replies?.[replyKey] ?? null;
-  const draftKey = `${notice.id}__${activeStudent.seatKey}`;
-
-  if (!(draftKey in ui.draftOptionByNotice)) {
-    ui.draftOptionByNotice[draftKey] = existingReply ? existingReply.optionIndex : null;
+  const tbody = el('tbody');
+  if (tally.rows.length === 0) {
+    tbody.appendChild(el('tr', {}, el('td', { colSpan: '4', className: 'status-missing', text: '暫未收到網上回條紀錄。' })));
+  } else {
+    for (const row of tally.rows) {
+      tbody.appendChild(
+        el(
+          'tr',
+          { className: row.multiEditWarning ? 'is-multi-edit' : '' },
+          el('td', { className: 'seat-key-cell', text: row.seatKey }),
+          el('td', { className: row.replied ? '' : 'status-missing', text: row.replied ? row.optionLabel : '未見網上紀錄' }),
+          el('td', { text: row.updatedAtLabel || '-' }),
+          el(
+            'td',
+            {},
+            row.multiEditWarning
+              ? el('span', { className: 'badge badge-warning', text: `曾改動 ${row.editCount} 次，請核對` })
+              : row.replied
+                ? el('span', { className: 'badge badge-neutral', text: '已提交 1 次' })
+                : el('span', { className: 'status-missing', text: '' }),
+          ),
+        ),
+      );
+    }
   }
-  const selectedOptIdx = ui.draftOptionByNotice[draftKey];
 
-  let blockBanner = null;
-  if (!gradeAllowed) {
-    blockBanner = el('div', {
-      className: 'reply-ineligible-banner',
-      text: `此通告不適用於 ${activeStudent.classId} 班（僅限${formatGradesLabel(notice.grades)}）`,
-    });
-  } else if (!seatActive) {
-    blockBanner = el('div', {
-      className: 'reply-ineligible-banner',
-      text: `學號 ${activeStudent.seatKey} 現時不在有效學號名單內（或已列為退學空號），請向校務處查詢。`,
-    });
-  } else if (!codeStillValid) {
-    blockBanner = el(
+  stack.appendChild(
+    el(
       'div',
-      { className: 'reply-ineligible-banner' },
-      el('div', {
-        text: `校務處已更新 ${activeStudent.classId} 班的 4 位共用班碼，請重新輸入最新班碼以繼續簽署回條。`,
-      }),
+      { className: 'table-scroll' },
       el(
-        'div',
-        { className: 'form-actions mt-sm' },
-        el('button', {
-          className: 'btn btn-outline btn-sm',
-          text: `重新輸入 ${activeStudent.classId} 班碼`,
-          attrs: { type: 'button' },
-          on: {
-            click: () => {
-              ui.bindFormOpen = true;
-              renderSiblingToolbar();
-              const clsSel = byId('bind-class');
-              if (clsSel) {
-                clsSel.value = activeStudent.classId;
-                updateBindSeatOptions();
-                byId('bind-seat').value = String(activeStudent.seatNo);
-                updateBindConfirmationLabel(true);
-              }
-              byId('sibling-toolbar-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-              byId('bind-code')?.focus();
-            },
-          },
-        }),
+        'table',
+        { className: 'tally-table' },
+        el('thead', {}, el('tr', {}, el('th', { text: '學號' }), el('th', { text: '回覆結果' }), el('th', { text: '最後紀錄時間' }), el('th', { text: '核對狀態' }))),
+        tbody,
       ),
-    );
-  }
-
-  const controlsDisabled = isExpired || !gradeAllowed || !seatActive || !codeStillValid;
-  const radioName = `reply-radio-${notice.id}-${activeStudent.seatKey}`;
-
-  const optionNodes = notice.options.map((label, idx) => {
-    const radio = el('input', {
-      attrs: {
-        type: 'radio',
-        name: radioName,
-        value: String(idx),
-      },
-      props: {
-        checked: selectedOptIdx === idx,
-        disabled: controlsDisabled,
-      },
-      on: {
-        change: () => {
-          ui.draftOptionByNotice[draftKey] = idx;
-        },
-      },
-    });
-    return el(
-      'label',
-      { className: `reply-option-label${controlsDisabled ? ' is-disabled' : ''}` },
-      radio,
-      el('span', { text: label }),
-    );
-  });
-
-  const errorBanner = el('p', {
-    className: 'form-error',
-    attrs: { role: 'alert', hidden: true },
-  });
-
-  let submittedBanner = null;
-  if (existingReply && Number.isInteger(existingReply.optionIndex) && notice.options[existingReply.optionIndex]) {
-    const choiceText = notice.options[existingReply.optionIndex];
-    const timeText = formatHkTimestamp(existingReply.updatedAtMs);
-    const suffix = isExpired
-      ? '（已過截止時間，紀錄已鎖定）。'
-      : '（無須抄寫編號入手冊；截止前可再按修改）。';
-    submittedBanner = el('div', {
-      className: 'reply-submitted-banner',
-      text: `已於 ${timeText} 紀錄「${choiceText}」${suffix}`,
-    });
-  }
-
-  const submitBtn = el('button', {
-    className: existingReply ? 'btn btn-forest' : 'btn btn-primary',
-    text: existingReply
-      ? `修改並更新回條（${activeStudent.seatKey}）`
-      : `確認提交回條（${activeStudent.seatKey}）`,
-    attrs: { type: 'button' },
-    props: { disabled: controlsDisabled },
-    on: {
-      click: async () => {
-        const chosenIdx = ui.draftOptionByNotice[draftKey];
-        if (!Number.isInteger(chosenIdx)) {
-          errorBanner.textContent = '請先點選其中一個回條選項。';
-          errorBanner.hidden = false;
-          return;
-        }
-        errorBanner.hidden = true;
-        const result = applyReplySubmission(ui.state, {
-          noticeId: notice.id,
-          classId: activeStudent.classId,
-          seatNo: activeStudent.seatNo,
-          optionIndex: chosenIdx,
-          nowMs: Date.now(),
-        });
-        if (!result.ok) {
-          errorBanner.textContent = result.error;
-          errorBanner.hidden = false;
-          return;
-        }
-        const persisted = await store.submitParentReply(
-          result.nextState,
-          result.record,
-          activeStudent.classCode,
-        );
-        if (!persisted.ok) {
-          errorBanner.textContent = persisted.error;
-          errorBanner.hidden = false;
-          return;
-        }
-        ui.state = persisted.state;
-        ui.draftOptionByNotice[draftKey] = result.record.optionIndex;
-        showToast(
-          `已於 ${formatHkTimestamp(result.record.updatedAtMs)} 紀錄 ${activeStudent.seatKey} 回條。`,
-        );
-        renderAll();
-      },
-    },
-  });
-
-  const privacyReminder = el('p', {
-    className: 'reply-privacy-note',
-    text: `如有食物敏感、服藥或特別接送叮囑，請照舊寫手冊或致電校務處 ${SCHOOL_INFO.phone}（本頁不設打字留言欄以保障私隱）。`,
-  });
-
-  return el(
-    'div',
-    { className: 'reply-box' },
-    headerRow,
-    blockBanner,
-    submittedBanner,
-    el('div', { className: 'reply-options-list', attrs: { role: 'radiogroup', 'aria-label': notice.title } }, optionNodes),
-    errorBanner,
-    el('div', { className: 'reply-submit-row' }, el('div', { className: 'form-actions' }, submitBtn), privacyReminder),
+    ),
   );
+
+  return stack;
 }
 
-function renderParentNotices() {
-  const container = byId('parent-notices-list');
-  if (!container) {
+function renderTeacherWorkspace() {
+  if (!state.session || !state.dashboard) {
     return;
   }
+  const { scope, label } = state.session;
+  const isClassTeacher = CLASS_IDS.includes(scope);
+  const teamInfo = TEAM_SCOPES.find((t) => t.scopeId === scope) || null;
+  const classesMap = toClassesMap(state.dashboard.classes);
+  const notices = Array.isArray(state.dashboard.notices) ? state.dashboard.notices : [];
+  const replies = Array.isArray(state.dashboard.replies) ? state.dashboard.replies : [];
 
-  const allNotices = [...(Array.isArray(ui.state.notices) ? ui.state.notices : [])].sort(
-    (a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0),
-  );
+  byId('teacher-scope-badge').textContent = isClassTeacher ? `只限 ${scope} 班權限` : `只限 ${teamInfo ? teamInfo.label : scope} 權限`;
+  byId('teacher-workspace-title').textContent = `${label}工作台`;
+  byId('teacher-sync-time').textContent = state.staffLastSyncMs ? formatHkClockTime(state.staffLastSyncMs) : '--:--:--';
 
-  const visibleNotices = ui.filterParentByGrade
-    ? allNotices.filter((n) => Array.isArray(n.grades) && n.grades.includes(ui.selectedGrade))
-    : allNotices;
-
-  if (visibleNotices.length === 0) {
-    const emptyMsg = allNotices.length === 0
-      ? '現時未有發佈校務通告。如學校 eClass 已恢復正常，請返回 eClass 查閱最新校務資訊。'
-      : `現時未有適用於${GRADE_LABELS[ui.selectedGrade]}的通告；可取消勾選「只顯示目前所選年級」查看全部通告。`;
-    container.replaceChildren(el('div', { className: 'empty-state', text: emptyMsg }));
-    return;
+  byId('teacher-target-readonly').textContent = isClassTeacher
+    ? `適用對象：只限 ${scope} 班（系統已鎖定本班權限）`
+    : `適用組別：${teamInfo ? teamInfo.label : scope}（自由報名模式）`;
+  byId('teacher-team-targets-wrap').hidden = isClassTeacher;
+  byId('teacher-reply-mode').disabled = !isClassTeacher || teacherFormCtrl.isLocked();
+  if (!isClassTeacher) {
+    byId('teacher-reply-mode').value = 'opt_in';
   }
 
-  const cards = visibleNotices.map((notice) => {
-    const badges = [
-      el('span', { className: 'badge badge-grade', text: formatGradesLabel(notice.grades) }),
-    ];
+  byId('teacher-visible-heading').textContent = isClassTeacher
+    ? `${scope} 班家長現時見到的全部事項`
+    : `${teamInfo ? teamInfo.label : scope} 相關事項`;
 
-    if (notice.hasReply) {
-      badges.push(
-        el('span', {
-          className: `badge ${notice.replyMode === 'opt_in' ? 'badge-optin' : 'badge-reply'}`,
-          text: notice.replyMode === 'opt_in' ? '自由報名／校隊回條' : '全班必覆回條',
-        }),
-      );
-      if (Number.isFinite(notice.deadlineMs) && Date.now() > notice.deadlineMs) {
-        badges.push(el('span', { className: 'badge badge-locked', text: '已截止鎖定' }));
-      }
-    } else {
-      badges.push(el('span', { className: 'badge badge-neutral', text: '純通知' }));
-    }
-
-    const pdfRow = isSafeSchoolUrl(notice.pdfUrl)
-      ? el(
+  const noticesList = byId('teacher-notices-list');
+  clear(noticesList);
+  const sortedNotices = [...notices].sort((a, b) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0));
+  if (sortedNotices.length === 0) {
+    noticesList.appendChild(el('div', { className: 'empty-state', text: '暫時未有任何相關通告或功課提醒。' }));
+  } else {
+    for (const notice of sortedNotices) {
+      const isOwn = String(notice.authorScope || '').toUpperCase() === String(scope).toUpperCase();
+      const replyCount = countRepliesForNotice(notice.id);
+      const isHw = notice.category === 'homework';
+      const item = el(
+        'div',
+        { className: notice.archived ? 'admin-list-item is-archived' : 'admin-list-item' },
+        el(
           'div',
-          { className: 'notice-pdf-row' },
-          el('a', {
-            className: 'btn btn-outline btn-sm',
-            text: '查看學校官網通告原檔',
-            attrs: {
-              href: notice.pdfUrl,
-              target: '_blank',
-              rel: 'noopener noreferrer',
+          { className: 'admin-item-copy' },
+          el(
+            'div',
+            { className: 'badge-row' },
+            el('span', { className: isHw ? 'badge badge-homework' : 'badge badge-notice', text: isHw ? '功課・提醒' : '通告' }),
+            el('span', { className: 'badge badge-grade', text: formatTargetsLabel(notice.targetClasses, notice.teamScope) }),
+            isOwn
+              ? el('span', { className: 'badge badge-readonly', text: '由本工作台發佈' })
+              : el('span', { className: 'badge badge-neutral', text: `${notice.authorLabel || '校務處'}（唯讀）` }),
+            notice.hasReply ? el('span', { className: 'badge badge-reply', text: `已收回條：${replyCount} 份` }) : null,
+            notice.archived ? el('span', { className: 'badge badge-locked', text: '已封存' }) : null,
+          ),
+          el('strong', { text: notice.title }),
+          el('p', { className: 'notice-meta-line', text: `發佈於 ${formatHkTimestamp(notice.createdAtMs)}` }),
+        ),
+      );
+
+      if (isOwn) {
+        const actions = el('div', { className: 'toolbar-actions' });
+        actions.appendChild(
+          el('button', {
+            type: 'button',
+            className: 'btn btn-outline btn-xs',
+            text: '修改（保留已收回條）',
+            onClick: () => teacherFormCtrl.loadForEdit(notice, replyCount),
+          }),
+        );
+        actions.appendChild(
+          el('button', {
+            type: 'button',
+            className: 'btn btn-ghost btn-xs',
+            text: notice.archived ? '取消封存' : '封存收起',
+            onClick: async () => {
+              try {
+                await api.updateNotice(notice.id, { archived: !notice.archived });
+                showToast(notice.archived ? '已重新上架至家長主頁。' : '已封存收起（已收回條仍保留）。');
+                await Promise.all([refreshStaffDashboard(), refreshPublicData()]);
+                renderTeacherWorkspace();
+              } catch (err) {
+                showToast(err?.message || '操作失敗。', true);
+              }
             },
           }),
-        )
-      : null;
-
-    const replyBox = ui.state.stage === 2 && notice.hasReply ? buildParentReplyBox(notice) : null;
-
-    return el(
-      'article',
-      { className: 'notice-card' },
-      el('div', { className: 'badge-row' }, badges),
-      el('h3', { className: 'notice-title', text: notice.title }),
-      notice.bodyText ? el('p', { className: 'notice-body', text: notice.bodyText }) : null,
-      pdfRow,
-      replyBox,
-    );
-  });
-
-  container.replaceChildren(...cards);
-}
-
-function renderParentView() {
-  const stage1Banner = byId('parent-stage1-banner');
-  if (stage1Banner) {
-    stage1Banner.hidden = ui.state.stage !== 1;
-  }
-  const filterCheckbox = byId('parent-filter-my-grade');
-  if (filterCheckbox) {
-    filterCheckbox.checked = ui.filterParentByGrade;
-  }
-  renderScheduleBoard();
-  renderSiblingToolbar();
-  renderParentNotices();
-}
-
-/* =========================================================
- * 畫面 2：老師純睇點算頁（百分百純睇、零修改權限）
- * ========================================================= */
-function triggerCsvDownload(csvText, filename) {
-  const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
-  const blobUrl = URL.createObjectURL(blob);
-  const link = el('a', {
-    attrs: {
-      href: blobUrl,
-      download: filename,
-    },
-  });
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
-}
-
-function renderTeacherView() {
-  const lockGate = byId('teacher-lock-gate');
-  const workspace = byId('teacher-workspace');
-  if (!lockGate || !workspace) {
-    return;
+        );
+        if (replyCount === 0) {
+          actions.appendChild(
+            el('button', {
+              type: 'button',
+              className: 'btn btn-ghost btn-xs',
+              text: '刪除',
+              onClick: () => {
+                openConfirmModal('確定刪除此項目？', `「${notice.title}」目前未有家長回條，刪除後將無法復原。`, '確認刪除', async () => {
+                  try {
+                    await api.deleteNotice(notice.id);
+                    showToast('已刪除該項目。');
+                    await Promise.all([refreshStaffDashboard(), refreshPublicData()]);
+                    renderTeacherWorkspace();
+                  } catch (err) {
+                    showToast(err?.message || '刪除失敗。', true);
+                  }
+                });
+              },
+            }),
+          );
+        }
+        item.appendChild(actions);
+      }
+      noticesList.appendChild(item);
+    }
   }
 
-  lockGate.hidden = ui.teacherUnlocked;
-  workspace.hidden = !ui.teacherUnlocked;
-  if (!ui.teacherUnlocked) {
-    return;
-  }
-
-  const stageBadge = byId('teacher-stage-badge');
-  if (stageBadge) {
-    stageBadge.textContent = ui.state.stage === 1 ? '目前為第一階段（暫停簽回條）' : '目前為第二階段（收集回條中）';
-  }
-
-  const classSelect = byId('teacher-class-select');
-  const noticeSelect = byId('teacher-notice-select');
-  const tallyWrap = byId('teacher-tally-container');
-  if (!classSelect || !noticeSelect || !tallyWrap) {
-    return;
-  }
-
-  if (classSelect.options.length === 0) {
-    const classOpts = CLASS_IDS.map((cid) =>
-      el('option', {
-        text: `${cid} 班（${GRADE_LABELS[ui.state.classes[cid]?.grade ?? 1]}）`,
-        props: { value: cid },
-      }),
-    );
-    classSelect.replaceChildren(...classOpts);
-  }
-  classSelect.value = ui.selectedTeacherClass;
-
-  const replyNotices = (Array.isArray(ui.state.notices) ? ui.state.notices : [])
-    .filter((n) => n && n.hasReply)
-    .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+  const replyNotices = sortedNotices.filter((n) => n.hasReply);
+  const tallySelect = byId('teacher-tally-notice-select');
+  clear(tallySelect);
+  const tallyBox = byId('teacher-tally-container');
+  clear(tallyBox);
 
   if (replyNotices.length === 0) {
-    noticeSelect.replaceChildren(el('option', { text: '暫時未有需回條通告', props: { value: '' } }));
-    ui.selectedTeacherNoticeId = '';
-    tallyWrap.replaceChildren(
-      el('div', {
-        className: 'empty-state',
-        text: '現時沒有需要簽署回條的通告。校務處發佈需回條通告後，此處會自動顯示各班點算結果。',
-      }),
-    );
-    return;
-  }
-
-  if (!replyNotices.some((n) => n.id === ui.selectedTeacherNoticeId)) {
-    const clsGrade = ui.state.classes?.[ui.selectedTeacherClass]?.grade;
-    const matched = replyNotices.find((n) => Array.isArray(n.grades) && n.grades.includes(clsGrade));
-    ui.selectedTeacherNoticeId = (matched ?? replyNotices[0]).id;
-  }
-
-  noticeSelect.replaceChildren(
-    ...replyNotices.map((n) =>
-      el('option', {
-        text: `${n.title}（${n.replyMode === 'opt_in' ? '自由報名' : '全班必覆'}）`,
-        props: { value: n.id },
-      }),
-    ),
-  );
-  noticeSelect.value = ui.selectedTeacherNoticeId;
-
-  const notice = replyNotices.find((n) => n.id === ui.selectedTeacherNoticeId);
-  const classCfg = ui.state.classes?.[ui.selectedTeacherClass];
-  if (!notice || !classCfg) {
-    return;
-  }
-
-  if (!Array.isArray(notice.grades) || !notice.grades.includes(classCfg.grade)) {
-    tallyWrap.replaceChildren(
-      el(
-        'article',
-        { className: 'card' },
-        el('h3', { className: 'card-title', text: `${ui.selectedTeacherClass} 班不適用此通告` }),
-        el('p', {
-          className: 'card-desc',
-          text: `「${notice.title}」只適用於${formatGradesLabel(notice.grades)}，請切換至相應班別或選擇另一份通告。`,
-        }),
-      ),
-    );
-    return;
-  }
-
-  const tally = computeClassTally(ui.state, notice.id, ui.selectedTeacherClass);
-  const isOptIn = tally.replyMode === 'opt_in';
-  const skipNote = Array.isArray(classCfg.skipSeats) && classCfg.skipSeats.length > 0
-    ? `已扣除退學空號：${classCfg.skipSeats.join('、')} 號`
-    : `尾號 1–${classCfg.maxSeat} 號`;
-
-  const kpiCards = isOptIn
-    ? [
-        el(
-          'div',
-          { className: 'kpi-card' },
-          el('div', { className: 'kpi-label', text: '本班已報名／已覆人數' }),
-          el('div', { className: 'kpi-value is-forest', text: `${tally.repliedCount} 人` }),
-          el('div', { className: 'kpi-sub', text: '自由報名模式（不顯示未覆）' }),
-        ),
-        el(
-          'div',
-          { className: 'kpi-card' },
-          el('div', { className: 'kpi-label', text: '曾改動多次（請核對）' }),
-          el('div', { className: `kpi-value${tally.multiEditCount > 0 ? ' is-amber' : ''}`, text: `${tally.multiEditCount} 人` }),
-          el('div', { className: 'kpi-sub', text: '凡改動 2 次或以上自動標示' }),
-        ),
-      ]
-    : [
-        el(
-          'div',
-          { className: 'kpi-card' },
-          el('div', { className: 'kpi-label', text: '全班有效人數' }),
-          el('div', { className: 'kpi-value', text: `${tally.activeSeatCount} 人` }),
-          el('div', { className: 'kpi-sub', text: skipNote }),
-        ),
-        el(
-          'div',
-          { className: 'kpi-card' },
-          el('div', { className: 'kpi-label', text: '網上已覆人數' }),
-          el('div', { className: 'kpi-value is-forest', text: `${tally.repliedCount} 人` }),
-          el('div', { className: 'kpi-sub', text: `截止：${formatHkTimestamp(notice.deadlineMs)}` }),
-        ),
-        el(
-          'div',
-          { className: 'kpi-card' },
-          el('div', { className: 'kpi-label', text: '網上未見紀錄' }),
-          el('div', { className: 'kpi-value is-crimson', text: `${tally.unsignedSeats.length} 人` }),
-          el('div', { className: 'kpi-sub', text: '請配合紙本回條點算' }),
-        ),
-        el(
-          'div',
-          { className: 'kpi-card' },
-          el('div', { className: 'kpi-label', text: '曾改動需核對' }),
-          el('div', { className: `kpi-value${tally.multiEditCount > 0 ? ' is-amber' : ''}`, text: `${tally.multiEditCount} 人` }),
-          el('div', { className: 'kpi-sub', text: '改動 ≥ 2 次自動掛橙牌' }),
-        ),
-      ];
-
-  const modeNoticeBanner = isOptIn
-    ? el('div', {
-        className: 'info-banner info-banner-calm',
-        text: '自由報名／校隊模式：已自動隱藏「未見紀錄學號」，只列出已報名／已回覆學號及所選項目。',
-      })
-    : el('div', {
-        className: 'info-banner info-banner-paper',
-        text: '紙本與網上紀錄如有出入，一律以家長親簽紙本回條為準（無須於網上補剔紙本）。',
-      });
-
-  const optionBreakdownCard = el(
-    'article',
-    { className: 'card' },
-    el('h3', { className: 'card-title', text: `${ui.selectedTeacherClass} 班各選項點算結果` }),
-    el(
-      'div',
-      { className: 'option-summary-list' },
-      tally.optionCounts.map((item) =>
-        el(
-          'div',
-          { className: 'option-summary-item' },
-          el('span', { text: item.label }),
-          el('span', { className: 'option-count-pill', text: `${item.count} 人` }),
-        ),
-      ),
-    ),
-  );
-
-  let unsignedCard = null;
-  if (!isOptIn) {
-    unsignedCard = el(
-      'article',
-      { className: 'card' },
-      el('h3', { className: 'card-title', text: `網上未見紀錄有效學號（共 ${tally.unsignedSeats.length} 人）` }),
-      el('p', {
-        className: 'card-desc',
-        text: `已自動扣除退學空號及超過尾號（${classCfg.maxSeat} 號）之空位，絕不會出現幽靈欠交。`,
-      }),
-      tally.unsignedSeats.length === 0
-        ? el('div', {
-            className: 'reply-submitted-banner mt-sm',
-            text: '本班所有有效學號均已有網上紀錄。',
-          })
-        : el(
-            'div',
-            { className: 'unsigned-chips' },
-            tally.unsignedSeats.map((seatNo) =>
-              el('span', {
-                className: 'unsigned-chip',
-                text: formatSeatKey(ui.selectedTeacherClass, seatNo),
-              }),
-            ),
-          ),
-    );
-  }
-
-  const csvCard = el(
-    'article',
-    { className: 'csv-export-box' },
-    el(
-      'div',
-      { className: 'csv-export-buttons' },
-      el('button', {
-        className: 'btn btn-forest',
-        text: `下載自動對號試算表 (.csv)（${ui.selectedTeacherClass} 班）`,
-        attrs: { type: 'button' },
-        on: {
-          click: () => {
-            const csv = buildTallyCsv(ui.state, notice.id, ui.selectedTeacherClass);
-            triggerCsvDownload(csv, `${notice.id}_${ui.selectedTeacherClass}_tally.csv`);
-            showToast(`已下載 ${ui.selectedTeacherClass} 班自動對號試算表 (.csv)`);
-          },
-        },
-      }),
-      el('button', {
-        className: 'btn btn-outline',
-        text: '下載本通告全校適用班別 (.csv)',
-        attrs: { type: 'button' },
-        on: {
-          click: () => {
-            const csv = buildTallyCsv(ui.state, notice.id, 'ALL');
-            triggerCsvDownload(csv, `${notice.id}_ALL_tally.csv`);
-            showToast('已下載本通告全校適用班別試算表 (.csv)');
-          },
-        },
-      }),
-    ),
-    el('p', {
-      className: 'csv-guide-text',
-      text: `貼落學校電腦名冊後，直接用表格底部的 VLOOKUP 公式按標準配對編號（例如 ${ui.selectedTeacherClass}-15）自動對號，就算名冊刪咗退學行都絕不錯位。`,
-    }),
-  );
-
-  const tableBodyRows = tally.rows.map((row) => {
-    const noteCellChildren = [];
-    if (row.multiEditWarning || row.editCount >= 2) {
-      noteCellChildren.push(
-        el('span', {
-          className: 'badge badge-warning',
-          text: `曾改動 ${row.editCount} 次，請核對`,
+    tallySelect.appendChild(el('option', { value: '', text: '暫無需要回條的項目' }));
+    tallyBox.appendChild(el('div', { className: 'empty-state', text: '目前沒有需要點算回條的項目。' }));
+  } else {
+    if (!replyNotices.some((n) => n.id === state.teacherTallyNoticeId)) {
+      state.teacherTallyNoticeId = replyNotices[0].id;
+    }
+    for (const n of replyNotices) {
+      const labelText = `${n.archived ? '[已封存] ' : ''}${n.title}`;
+      tallySelect.appendChild(el('option', { value: n.id, text: labelText, selected: n.id === state.teacherTallyNoticeId }));
+    }
+    const selectedNotice = replyNotices.find((n) => n.id === state.teacherTallyNoticeId) || replyNotices[0];
+    if (isClassTeacher && classesMap[scope]) {
+      tallyBox.appendChild(
+        renderTallyBlock({
+          notice: selectedNotice,
+          classConfig: classesMap[scope],
+          classesMap,
+          replies,
+          allowClassCsv: true,
         }),
       );
-    } else if (row.replied) {
-      noteCellChildren.push(el('span', { className: 'badge badge-readonly', text: '已紀錄 1 次' }));
     } else {
-      noteCellChildren.push(el('span', { className: 'status-missing', text: '請核對紙本' }));
-    }
-
-    return el(
-      'tr',
-      { className: row.multiEditWarning ? 'is-multi-edit' : '' },
-      el('td', { className: 'seat-key-cell', text: row.seatKey }),
-      el('td', {
-        className: row.replied ? '' : 'status-missing',
-        text: row.replied ? row.optionLabel : '未見網上紀錄',
-      }),
-      el('td', { text: row.replied ? row.updatedAtLabel : '—' }),
-      el('td', {}, noteCellChildren),
-    );
-  });
-
-  const rowsCard = el(
-    'article',
-    { className: 'card' },
-    el('h3', {
-      className: 'card-title',
-      text: isOptIn
-        ? `${ui.selectedTeacherClass} 班已報名學號明細（純睇）`
-        : `${ui.selectedTeacherClass} 班有效學號點算明細（純睇）`,
-    }),
-    tally.rows.length === 0
-      ? el('p', { className: 'card-desc', text: '本班暫時未有網上報名紀錄。' })
-      : el(
+      const matrix = computeSchoolMatrix(selectedNotice, classesMap, replies);
+      const teamStack = el('div', { className: 'tally-stack' });
+      teamStack.appendChild(
+        el(
+          'div',
+          { className: 'matrix-summary-strip' },
+          el('span', { text: `自由報名已覆總數：${matrix.totalReplied} 人` }),
+          matrix.totalMultiEdit > 0 ? el('span', { className: 'badge badge-warning', text: `多次改動需核對：${matrix.totalMultiEdit} 人` }) : null,
+          el('button', {
+            type: 'button',
+            className: 'btn btn-forest btn-xs',
+            text: '下載校隊點算試算表 (.csv)',
+            onClick: () => {
+              const csv = buildTallyCsv(selectedNotice, classesMap, replies, 'ALL');
+              downloadTextFile(`luaaps-${scope}-${selectedNotice.id}.csv`, csv, 'text/csv;charset=utf-8');
+            },
+          }),
+        ),
+      );
+      const tbody = el('tbody');
+      let anyRows = false;
+      for (const cid of CLASS_IDS) {
+        if (!classesMap[cid] || !selectedNotice.targetClasses.includes(cid)) {
+          continue;
+        }
+        const t = computeClassTally(selectedNotice, classesMap[cid], replies);
+        for (const row of t.rows) {
+          anyRows = true;
+          tbody.appendChild(
+            el(
+              'tr',
+              { className: row.multiEditWarning ? 'is-multi-edit' : '' },
+              el('td', { className: 'seat-key-cell', text: row.seatKey }),
+              el('td', { text: row.optionLabel }),
+              el('td', { text: row.updatedAtLabel }),
+              el('td', {}, row.multiEditWarning ? el('span', { className: 'badge badge-warning', text: `曾改動 ${row.editCount} 次，請核對` }) : el('span', { className: 'badge badge-neutral', text: '已提交 1 次' })),
+            ),
+          );
+        }
+      }
+      if (!anyRows) {
+        tbody.appendChild(el('tr', {}, el('td', { colSpan: '4', className: 'status-missing', text: '暫未收到團員網上回條。' })));
+      }
+      teamStack.appendChild(
+        el(
           'div',
           { className: 'table-scroll' },
           el(
             'table',
             { className: 'tally-table' },
-            el(
-              'thead',
-              {},
-              el(
-                'tr',
-                {},
-                el('th', { text: '標準配對編號' }),
-                el('th', { text: '網上回覆結果' }),
-                el('th', { text: '最後紀錄時間' }),
-                el('th', { text: '核對提示' }),
-              ),
-            ),
-            el('tbody', {}, tableBodyRows),
+            el('thead', {}, el('tr', {}, el('th', { text: '學號' }), el('th', { text: '回覆結果' }), el('th', { text: '最後紀錄時間' }), el('th', { text: '核對狀態' }))),
+            tbody,
           ),
         ),
-  );
+      );
+      tallyBox.appendChild(teamStack);
+    }
+  }
 
-  tallyWrap.replaceChildren(
-    el(
-      'div',
-      { className: 'tally-stack' },
-      el('div', { className: 'kpi-grid' }, kpiCards),
-      modeNoticeBanner,
-      optionBreakdownCard,
-      unsignedCard,
-      csvCard,
-      rowsCard,
-    ),
-  );
+  const seatCard = byId('teacher-seat-card');
+  if (isClassTeacher && classesMap[scope]) {
+    seatCard.hidden = false;
+    const seatSelect = byId('teacher-reset-seat-select');
+    clear(seatSelect);
+    for (const seatNo of getActiveSeats(classesMap[scope])) {
+      seatSelect.appendChild(el('option', { value: String(seatNo), text: formatSeatKey(scope, seatNo) }));
+    }
+  } else {
+    seatCard.hidden = true;
+  }
 }
 
-/* =========================================================
- * 畫面 3：校務處 3 格極簡發佈及管理頁
- * ========================================================= */
-async function commitAdminMutation(nextState, successMessage) {
-  const result = await store.publishAdminState(nextState, ui.adminPasscode);
-  if (!result.ok) {
-    showToast(result.error || '儲存失敗，請檢查校務處發佈碼。', true);
-    return false;
-  }
-  ui.state = result.state;
-  if (successMessage) {
-    showToast(successMessage);
-  }
-  renderAll();
-  return true;
+function setAdminTab(tab) {
+  state.adminTab = tab;
+  const isDaily = tab === 'daily';
+  byId('admin-tab-daily').classList.toggle('is-active', isDaily);
+  byId('admin-tab-daily').setAttribute('aria-selected', isDaily ? 'true' : 'false');
+  byId('admin-tab-settings').classList.toggle('is-active', !isDaily);
+  byId('admin-tab-settings').setAttribute('aria-selected', !isDaily ? 'true' : 'false');
+  byId('admin-panel-daily').hidden = !isDaily;
+  byId('admin-panel-settings').hidden = isDaily;
 }
 
-function renderAdminOptionsEditor() {
-  const wrap = byId('admin-options-list');
-  const addBtn = byId('btn-add-option');
-  if (!wrap || !addBtn) {
+function renderAdminMatrix() {
+  const notices = (Array.isArray(state.dashboard?.notices) ? state.dashboard.notices : []).filter((n) => n.hasReply);
+  const classesMap = toClassesMap(state.dashboard?.classes);
+  const replies = Array.isArray(state.dashboard?.replies) ? state.dashboard.replies : [];
+
+  const select = byId('admin-matrix-notice-select');
+  const summary = byId('admin-matrix-summary');
+  const grid = byId('admin-matrix-grid');
+  const detail = byId('admin-matrix-detail');
+  clear(select);
+  clear(summary);
+  clear(grid);
+  clear(detail);
+  detail.hidden = true;
+
+  if (notices.length === 0) {
+    select.appendChild(el('option', { value: '', text: '暫無需要回條的通告' }));
+    summary.textContent = '目前沒有需要點算回條的通告。';
+    byId('btn-admin-matrix-csv').disabled = true;
     return;
   }
 
-  const rows = ui.adminOptionsDraft.map((optText, idx) =>
-    el(
-      'div',
-      { className: 'option-editor-row' },
-      el('input', {
-        className: 'field-control',
-        attrs: {
-          type: 'text',
-          maxlength: '40',
-          placeholder: `回條選項 ${idx + 1}`,
-          'aria-label': `回條選項 ${idx + 1}`,
-        },
-        props: { value: optText },
-        on: {
-          input: (event) => {
-            ui.adminOptionsDraft[idx] = event.target.value;
+  byId('btn-admin-matrix-csv').disabled = false;
+  const sorted = [...notices].sort((a, b) => Number(a.archived) - Number(b.archived) || Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0));
+  if (!sorted.some((n) => n.id === state.adminMatrixNoticeId)) {
+    state.adminMatrixNoticeId = sorted[0].id;
+    state.adminMatrixSelectedClass = '';
+  }
+  for (const n of sorted) {
+    select.appendChild(
+      el('option', {
+        value: n.id,
+        text: `${n.archived ? '[已封存] ' : ''}${n.title}（${formatTargetsLabel(n.targetClasses, n.teamScope)}）`,
+        selected: n.id === state.adminMatrixNoticeId,
+      }),
+    );
+  }
+
+  const notice = sorted.find((n) => n.id === state.adminMatrixNoticeId) || sorted[0];
+  const matrix = computeSchoolMatrix(notice, classesMap, replies);
+  const pct = matrix.totalActive > 0 ? Math.round((matrix.totalReplied / matrix.totalActive) * 100) : 0;
+
+  summary.appendChild(
+    el('span', {
+      text:
+        matrix.replyMode === 'opt_in'
+          ? `自由報名已覆總計：${matrix.totalReplied} 人`
+          : `全校總進度：${matrix.totalReplied} / ${matrix.totalActive}（${pct}%）`,
+    }),
+  );
+  if (matrix.replyMode !== 'opt_in') {
+    summary.appendChild(el('span', { className: 'badge badge-reply', text: `未見網上紀錄：${matrix.totalUnsigned} 人` }));
+  }
+  if (matrix.totalMultiEdit > 0) {
+    summary.appendChild(el('span', { className: 'badge badge-warning', text: `曾多次改動：${matrix.totalMultiEdit} 人` }));
+  }
+
+  for (const row of matrix.rows) {
+    const isSelected = row.applicable && state.adminMatrixSelectedClass === row.classId;
+    let tileClass = 'matrix-tile';
+    if (!row.applicable) {
+      tileClass += ' is-na';
+    } else if (matrix.replyMode === 'mandatory' && row.complete) {
+      tileClass += ' is-complete';
+    } else if (matrix.replyMode === 'mandatory' && row.unsignedCount > 0) {
+      tileClass += ' is-pending';
+    }
+    if (isSelected) {
+      tileClass += ' is-selected';
+    }
+
+    grid.appendChild(
+      el(
+        'button',
+        {
+          type: 'button',
+          className: tileClass,
+          disabled: !row.applicable,
+          onClick: () => {
+            state.adminMatrixSelectedClass = state.adminMatrixSelectedClass === row.classId ? '' : row.classId;
+            renderAdminMatrix();
           },
         },
-      }),
-      ui.adminOptionsDraft.length > 2
-        ? el('button', {
-            className: 'btn btn-ghost btn-sm',
-            text: '刪除',
-            attrs: { type: 'button' },
-            on: {
-              click: () => {
-                ui.adminOptionsDraft.splice(idx, 1);
-                renderAdminOptionsEditor();
-              },
-            },
-          })
-        : null,
-    ),
-  );
-
-  wrap.replaceChildren(...rows);
-  addBtn.disabled = ui.adminOptionsDraft.length >= 4;
-}
-
-function renderAdminExistingNotices() {
-  const wrap = byId('admin-existing-notices');
-  if (!wrap) {
-    return;
+        el('span', { className: 'matrix-tile-class', text: row.classId }),
+        el('span', {
+          className: 'matrix-tile-count',
+          text: !row.applicable
+            ? '不適用'
+            : matrix.replyMode === 'opt_in'
+              ? `${row.repliedCount} 人`
+              : `${row.repliedCount}/${row.activeSeatCount}`,
+        }),
+        row.multiEditCount > 0 ? el('span', { className: 'matrix-tile-warn', text: `改動核對 ${row.multiEditCount}` }) : null,
+      ),
+    );
   }
 
-  const notices = [...(Array.isArray(ui.state.notices) ? ui.state.notices : [])].sort(
-    (a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0),
+  if (state.adminMatrixSelectedClass && matrix.byClass[state.adminMatrixSelectedClass]?.applicable && classesMap[state.adminMatrixSelectedClass]) {
+    detail.hidden = false;
+    detail.appendChild(
+      el(
+        'div',
+        { className: 'card-header card-header-tight' },
+        el('h4', { className: 'subsection-title', text: `${state.adminMatrixSelectedClass} 班點算詳情` }),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-ghost btn-xs',
+          text: '收起詳情',
+          onClick: () => {
+            state.adminMatrixSelectedClass = '';
+            renderAdminMatrix();
+          },
+        }),
+      ),
+    );
+    detail.appendChild(
+      renderTallyBlock({
+        notice,
+        classConfig: classesMap[state.adminMatrixSelectedClass],
+        classesMap,
+        replies,
+        allowClassCsv: true,
+      }),
+    );
+  }
+}
+
+function renderAdminNoticesList() {
+  const list = byId('admin-notices-list');
+  clear(list);
+  const notices = [...(Array.isArray(state.dashboard?.notices) ? state.dashboard.notices : [])].sort(
+    (a, b) => Number(a.archived) - Number(b.archived) || Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0),
   );
 
   if (notices.length === 0) {
-    wrap.replaceChildren(el('p', { className: 'card-desc', text: '現時沒有已發佈通告。' }));
+    list.appendChild(el('div', { className: 'empty-state', text: '目前沒有已發佈的通告或功課。' }));
     return;
   }
 
-  const replies = ui.state.replies ?? {};
-  const countReplies = (noticeId) =>
-    Object.values(replies).filter((r) => r && r.noticeId === noticeId).length;
-
-  const items = notices.map((notice) => {
-    const replyCount = countReplies(notice.id);
-    const isConfirming = ui.pendingDeleteNoticeId === notice.id;
-
-    const actions = isConfirming
-      ? [
-          el('button', {
-            className: 'btn btn-danger btn-sm',
-            text: '確認刪除',
-            attrs: { type: 'button' },
-            on: {
-              click: async () => {
-                const nextNotices = ui.state.notices.filter((n) => n.id !== notice.id);
-                const nextReplies = {};
-                for (const [k, v] of Object.entries(ui.state.replies ?? {})) {
-                  if (v && v.noticeId !== notice.id) {
-                    nextReplies[k] = v;
-                  }
-                }
-                ui.pendingDeleteNoticeId = null;
-                await commitAdminMutation(
-                  { ...ui.state, notices: nextNotices, replies: nextReplies },
-                  `已刪除通告「${notice.title}」`,
-                );
-              },
-            },
-          }),
-          el('button', {
-            className: 'btn btn-ghost btn-sm',
-            text: '取消',
-            attrs: { type: 'button' },
-            on: {
-              click: () => {
-                ui.pendingDeleteNoticeId = null;
-                renderAdminExistingNotices();
-              },
-            },
-          }),
-        ]
-      : [
-          el('button', {
-            className: 'btn btn-outline btn-sm',
-            text: '刪除通告',
-            attrs: { type: 'button' },
-            on: {
-              click: () => {
-                ui.pendingDeleteNoticeId = notice.id;
-                renderAdminExistingNotices();
-              },
-            },
-          }),
-        ];
-
-    return el(
-      'div',
-      { className: 'admin-list-item' },
-      el(
-        'div',
-        {},
-        el('strong', { text: notice.title }),
-        el('div', {
-          className: 'card-desc',
-          text: `${formatGradesLabel(notice.grades)}｜${
-            notice.hasReply
-              ? `${notice.replyMode === 'opt_in' ? '自由報名' : '全班必覆'}（截止 ${formatHkTimestamp(notice.deadlineMs)}・已收 ${replyCount} 份）`
-              : '純通知'
-          }`,
-        }),
-      ),
-      el('div', { className: 'toolbar-actions' }, actions),
-    );
-  });
-
-  wrap.replaceChildren(...items);
-}
-
-function renderAdminExceptions() {
-  const wrap = byId('admin-exceptions-list');
-  if (!wrap) {
-    return;
-  }
-
-  const list = [...(Array.isArray(ui.state.scheduleExceptions) ? ui.state.scheduleExceptions : [])].sort((a, b) =>
-    String(a.dateStr ?? '').localeCompare(String(b.dateStr ?? '')),
-  );
-
-  if (list.length === 0) {
-    wrap.replaceChildren(
-      el('p', { className: 'card-desc', text: '現時沒有設定特別放學日（全部按常規時間表顯示）。' }),
-    );
-    return;
-  }
-
-  const items = list.map((item) =>
-    el(
-      'div',
-      { className: 'admin-list-item' },
-      el(
-        'div',
-        {},
-        el('strong', { text: `${item.dateStr}（${formatGradesLabel(item.grades)}）` }),
-        el('div', {
-          className: 'card-desc',
-          text: `${item.dismissalTime}｜衣著：${item.uniform}${item.note ? `｜${item.note}` : ''}`,
-        }),
-      ),
+  for (const notice of notices) {
+    const replyCount = countRepliesForNotice(notice.id);
+    const isHw = notice.category === 'homework';
+    const actions = el('div', { className: 'toolbar-actions' });
+    actions.appendChild(
       el('button', {
-        className: 'btn btn-outline btn-sm',
-        text: '刪除',
-        attrs: { type: 'button' },
-        on: {
-          click: async () => {
-            const nextExceptions = ui.state.scheduleExceptions.filter(
-              (ex) => ex !== item && !(ex.id && item.id && ex.id === item.id),
-            );
-            await commitAdminMutation(
-              { ...ui.state, scheduleExceptions: nextExceptions },
-              `已刪除特別放學日 ${item.dateStr}`,
-            );
-          },
+        type: 'button',
+        className: 'btn btn-outline btn-xs',
+        text: '修改（保留回條）',
+        onClick: () => adminFormCtrl.loadForEdit(notice, replyCount),
+      }),
+    );
+    actions.appendChild(
+      el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-xs',
+        text: notice.archived ? '取消封存' : '封存收起',
+        onClick: async () => {
+          try {
+            await api.updateNotice(notice.id, { archived: !notice.archived });
+            showToast(notice.archived ? '已重新上架通告。' : '已封存收起通告（保留所有回條）。');
+            await Promise.all([refreshStaffDashboard(), refreshPublicData()]);
+            renderAdminWorkspace();
+          } catch (err) {
+            showToast(err?.message || '更新失敗。', true);
+          }
         },
       }),
-    ),
+    );
+    actions.appendChild(
+      el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-xs',
+        text: replyCount > 0 ? `刪除（連同 ${replyCount} 份回條）` : '刪除',
+        onClick: () => {
+          const warnMsg =
+            replyCount > 0
+              ? `將永久刪除「${notice.title}」並一併清除已收集的 ${replyCount} 份家長回條紀錄，無法復原。如只想收起顯示，請改按「封存收起」。`
+              : `確定永久刪除「${notice.title}」？`;
+          openConfirmModal('確認刪除通告？', warnMsg, replyCount > 0 ? `確認刪除及清除 ${replyCount} 份回條` : '確認刪除', async () => {
+            try {
+              await api.deleteNotice(notice.id);
+              showToast('已刪除通告。');
+              await Promise.all([refreshStaffDashboard(), refreshPublicData()]);
+              renderAdminWorkspace();
+            } catch (err) {
+              showToast(err?.message || '刪除失敗。', true);
+            }
+          });
+        },
+      }),
+    );
+
+    list.appendChild(
+      el(
+        'div',
+        { className: notice.archived ? 'admin-list-item is-archived' : 'admin-list-item' },
+        el(
+          'div',
+          { className: 'admin-item-copy' },
+          el(
+            'div',
+            { className: 'badge-row' },
+            el('span', { className: isHw ? 'badge badge-homework' : 'badge badge-notice', text: isHw ? '功課・提醒' : '校務通告' }),
+            el('span', { className: 'badge badge-grade', text: formatTargetsLabel(notice.targetClasses, notice.teamScope) }),
+            el('span', { className: 'badge badge-neutral', text: notice.authorLabel || '校務處' }),
+            notice.hasReply ? el('span', { className: 'badge badge-reply', text: `已收回條：${replyCount} 份` }) : null,
+            notice.archived ? el('span', { className: 'badge badge-locked', text: '已封存' }) : null,
+          ),
+          el('strong', { text: notice.title }),
+          el('p', { className: 'notice-meta-line', text: `發佈於 ${formatHkTimestamp(notice.createdAtMs)}` }),
+        ),
+        actions,
+      ),
+    );
+  }
+}
+
+function renderAdminScheduleSection() {
+  const reg = state.dashboard?.settings?.regularSchedule || state.settings.regularSchedule || DEFAULT_REGULAR_SCHEDULE;
+  byId('reg-mon-thu').value = reg.monToThu || DEFAULT_REGULAR_SCHEDULE.monToThu;
+  byId('reg-mon-thu-dismissal').value = reg.monToThuDismissal || DEFAULT_REGULAR_SCHEDULE.monToThuDismissal;
+  byId('reg-friday').value = reg.friday || DEFAULT_REGULAR_SCHEDULE.friday;
+  byId('reg-friday-dismissal').value = reg.fridayDismissal || DEFAULT_REGULAR_SCHEDULE.fridayDismissal;
+  byId('reg-uniform-note').value = reg.uniformNote || DEFAULT_REGULAR_SCHEDULE.uniformNote;
+  byId('reg-default-note').value = reg.defaultNote || DEFAULT_REGULAR_SCHEDULE.defaultNote;
+
+  const list = byId('admin-exceptions-list');
+  clear(list);
+  const exceptions = [...(Array.isArray(state.dashboard?.scheduleExceptions) ? state.dashboard.scheduleExceptions : [])].sort(
+    (a, b) => String(a.dateStr).localeCompare(String(b.dateStr)),
   );
 
-  wrap.replaceChildren(...items);
-}
-
-function parseSkipSeatsInput(rawValue, maxSeat) {
-  const trimmed = String(rawValue ?? '').trim();
-  if (!trimmed) {
-    return { ok: true, skipSeats: [] };
-  }
-  const tokens = trimmed.split(/[\s,，、]+/).filter(Boolean);
-  const seats = [];
-  for (const token of tokens) {
-    if (!/^\d+$/.test(token)) {
-      return { ok: false, error: '退學／空號只可輸入純數字（嚴禁輸入學生姓名），請用逗號分隔。' };
-    }
-    const num = Number(token);
-    if (!Number.isInteger(num) || num < 1 || num > maxSeat) {
-      return { ok: false, error: `空號 ${num} 超出該班尾號範圍（1–${maxSeat}）。` };
-    }
-    if (!seats.includes(num)) {
-      seats.push(num);
-    }
-  }
-  seats.sort((a, b) => a - b);
-  return { ok: true, skipSeats: seats };
-}
-
-function buildParentGroupMessageNoUrl(classId, classCode) {
-  return `【嶺小臨時校務板提示】${classId} 班臨時簽署回條共用班碼為：${classCode}。請家長自行開啟嶺小官方網站或已收藏的臨時校務板，輸入學號及上述班碼簽署回條（為防釣魚騙案，本班群訊息絕不附帶任何網址連結）。`;
-}
-
-function renderAdminClasses() {
-  const wrap = byId('admin-classes-list');
-  if (!wrap) {
+  if (exceptions.length === 0) {
+    list.appendChild(el('div', { className: 'empty-state', text: '暫未設定任何特別放學日。' }));
     return;
   }
 
-  const cards = CLASS_IDS.map((classId) => {
-    const cfg = ui.state.classes?.[classId];
-    if (!cfg) {
-      return null;
+  for (const ex of exceptions) {
+    list.appendChild(
+      el(
+        'div',
+        { className: 'admin-list-item' },
+        el(
+          'div',
+          { className: 'admin-item-copy' },
+          el(
+            'div',
+            { className: 'badge-row' },
+            el('span', { className: 'badge badge-exception', text: ex.dateStr }),
+            el('span', { className: 'badge badge-grade', text: formatTargetsLabel(ex.targetClasses) }),
+          ),
+          el('strong', { text: `${ex.dismissalTime}・衣著：${ex.uniform}` }),
+          ex.note ? el('p', { className: 'notice-meta-line', text: ex.note }) : null,
+        ),
+        el(
+          'div',
+          { className: 'toolbar-actions' },
+          el('button', {
+            type: 'button',
+            className: 'btn btn-outline btn-xs',
+            text: '修改',
+            onClick: () => {
+              state.adminEditingExceptionId = ex.id;
+              byId('admin-exc-edit-banner').hidden = false;
+              byId('exc-date').value = ex.dateStr;
+              byId('exc-dismissal').value = ex.dismissalTime;
+              byId('exc-uniform').value = ex.uniform;
+              byId('exc-note').value = ex.note || '';
+              setCheckedClasses('exc-class-cb', ex.targetClasses);
+              byId('admin-exception-form').scrollIntoView({ behavior: 'smooth', block: 'center' });
+            },
+          }),
+          el('button', {
+            type: 'button',
+            className: 'btn btn-ghost btn-xs',
+            text: '刪除',
+            onClick: () => {
+              openConfirmModal('刪除特別放學日？', `確定刪除 ${ex.dateStr} 的特別安排紀錄？`, '確認刪除', async () => {
+                try {
+                  await api.deleteException(ex.id);
+                  showToast('已刪除特別放學日紀錄。');
+                  await Promise.all([refreshStaffDashboard(), refreshPublicData()]);
+                  renderAdminWorkspace();
+                } catch (err) {
+                  showToast(err?.message || '刪除失敗。', true);
+                }
+              });
+            },
+          }),
+        ),
+      ),
+    );
+  }
+}
+
+function renderAdminClassesSettings() {
+  const container = byId('admin-classes-list');
+  clear(container);
+  const classesMap = toClassesMap(state.dashboard?.classes);
+
+  for (const cid of CLASS_IDS) {
+    const cfg = classesMap[cid] || { classId: cid, grade: classIdToGrade(cid), maxSeat: 26, skipSeats: [] };
+    const activeSeats = getActiveSeats(cfg);
+    const maxInput = el('input', {
+      type: 'number',
+      min: '1',
+      max: '60',
+      className: 'field-control',
+      value: String(cfg.maxSeat),
+      'aria-label': `${cid} 班尾號`,
+    });
+    const skipInput = el('input', {
+      type: 'text',
+      className: 'field-control',
+      value: (cfg.skipSeats || []).join(', '),
+      placeholder: '例如：11, 19',
+      'aria-label': `${cid} 班退學空號`,
+    });
+    const seatSelect = el('select', { className: 'field-control class-reset-select', 'aria-label': `選擇 ${cid} 班重設學號` });
+    for (const seatNo of activeSeats) {
+      seatSelect.appendChild(el('option', { value: String(seatNo), text: formatSeatKey(cid, seatNo) }));
     }
-    const activeCount = getActiveSeats(cfg).length;
 
-    const maxSeatInput = el('input', {
-      className: 'field-control',
-      attrs: {
-        type: 'number',
-        min: '1',
-        max: '45',
-        'aria-label': `${classId} 班尾號`,
-      },
-      props: { value: String(cfg.maxSeat) },
-    });
-
-    const skipSeatsInput = el('input', {
-      className: 'field-control',
-      attrs: {
-        type: 'text',
-        placeholder: '例如：11 或 5, 11',
-        'aria-label': `${classId} 班退學空號（純數字）`,
-      },
-      props: { value: (cfg.skipSeats ?? []).join(', ') },
-    });
-
-    const cardErr = el('p', {
-      className: 'form-error',
-      attrs: { role: 'alert', hidden: true },
-    });
-
-    return el(
+    const card = el(
       'div',
       { className: 'class-admin-card' },
       el(
         'div',
         { className: 'class-admin-head' },
-        el(
-          'div',
-          {},
-          el('span', { className: 'class-admin-title', text: `${classId} 班` }),
-          ' ',
-          el('span', { className: 'badge badge-neutral', text: `有效 ${activeCount} 人` }),
-        ),
-        el('span', { className: 'class-code-pill', text: `班碼：${cfg.classCode}` }),
+        el('span', { className: 'class-admin-title', text: `${cid} 班` }),
+        el('span', { className: 'badge badge-readonly', text: `有效人數：${activeSeats.length} 人` }),
       ),
       el(
         'div',
         { className: 'class-admin-fields' },
-        el('div', { className: 'field' }, el('span', { className: 'field-label', text: '尾號' }), maxSeatInput),
-        el('div', { className: 'field' }, el('span', { className: 'field-label', text: '退學／空號（純數字）' }), skipSeatsInput),
+        el('div', { className: 'field' }, el('span', { className: 'field-label', text: '尾號' }), maxInput),
+        el('div', { className: 'field' }, el('span', { className: 'field-label', text: '退學／空號（逗號分隔）' }), skipInput),
       ),
-      cardErr,
       el(
         'div',
-        { className: 'class-admin-actions' },
+        { className: 'form-actions' },
         el('button', {
-          className: 'btn btn-primary btn-sm',
-          text: '儲存學號設定',
-          attrs: { type: 'button' },
-          on: {
-            click: async () => {
-              const nextMax = Number(maxSeatInput.value);
-              if (!Number.isInteger(nextMax) || nextMax < 1 || nextMax > 45) {
-                cardErr.textContent = '尾號必須為 1 至 45 的整數。';
-                cardErr.hidden = false;
-                return;
-              }
-              const parsedSkips = parseSkipSeatsInput(skipSeatsInput.value, nextMax);
-              if (!parsedSkips.ok) {
-                cardErr.textContent = parsedSkips.error;
-                cardErr.hidden = false;
-                return;
-              }
-              cardErr.hidden = true;
-              const nextClasses = {
-                ...ui.state.classes,
-                [classId]: {
-                  ...cfg,
-                  maxSeat: nextMax,
-                  skipSeats: parsedSkips.skipSeats,
-                },
-              };
-              await commitAdminMutation(
-                { ...ui.state, classes: nextClasses },
-                `已更新 ${classId} 班有效學號（尾號 ${nextMax}，有效 ${getActiveSeats(nextClasses[classId]).length} 人）`,
-              );
-            },
+          type: 'button',
+          className: 'btn btn-outline btn-xs',
+          text: '儲存人數設定',
+          onClick: async () => {
+            const maxSeat = Number(maxInput.value);
+            if (!Number.isInteger(maxSeat) || maxSeat < 1 || maxSeat > 60) {
+              showToast(`${cid} 班尾號須為 1 至 60 之間的整數。`, true);
+              return;
+            }
+            const skipSeats = skipInput.value
+              .split(/[,，\s]+/)
+              .map((s) => Number(s.trim()))
+              .filter((n) => Number.isInteger(n) && n >= 1 && n <= maxSeat);
+            try {
+              await api.updateClassConfig(cid, { maxSeat, skipSeats });
+              showToast(`已更新 ${cid} 班有效學號設定。`);
+              await Promise.all([refreshStaffDashboard(), refreshPublicData()]);
+              renderAdminWorkspace();
+            } catch (err) {
+              showToast(err?.message || '儲存失敗。', true);
+            }
           },
         }),
         el('button', {
-          className: 'btn btn-outline btn-sm',
-          text: '更換新班碼',
-          attrs: { type: 'button' },
-          on: {
-            click: async () => {
-              let nextCode = generateClassCode();
-              if (nextCode === cfg.classCode) {
-                nextCode = generateClassCode();
-              }
-              const nextClasses = {
-                ...ui.state.classes,
-                [classId]: {
-                  ...cfg,
-                  classCode: nextCode,
-                },
-              };
-              await commitAdminMutation(
-                { ...ui.state, classes: nextClasses },
-                `已更換 ${classId} 班共用班碼為：${nextCode}`,
-              );
-            },
+          type: 'button',
+          className: 'btn btn-primary btn-xs',
+          text: '產生並預覽 A4 手冊碼紙條',
+          onClick: () => {
+            openConfirmModal(
+              `重新產生 ${cid} 班全部手冊碼？`,
+              `此操作會為 ${cid} 班全部 ${activeSeats.length} 個有效學號產生全新 6 位手冊碼，舊碼即時作廢，並開啟 1 頁 A4 無名紙條列印預覽。`,
+              '確認產生並列印',
+              async () => {
+                try {
+                  const res = await api.generateClassSeatSlips({ classId: cid });
+                  openSlipsPreviewModal(res.classId || cid, res.slips || []);
+                  await refreshStaffDashboard();
+                } catch (err) {
+                  showToast(err?.message || '產生手冊碼失敗。', true);
+                }
+              },
+            );
           },
         }),
+      ),
+      el(
+        'div',
+        { className: 'class-reset-row' },
+        seatSelect,
         el('button', {
-          className: 'btn btn-forest btn-sm',
-          text: '複製班群通知範本（零網址）',
-          attrs: { type: 'button' },
-          on: {
-            click: async () => {
-              const msg = buildParentGroupMessageNoUrl(classId, cfg.classCode);
-              const copied = await copyTextSafe(msg);
-              showToast(
-                copied
-                  ? `已複製 ${classId} 班群通知範本（不含任何網址連結）`
-                  : `請手動複製：${msg}`,
-                !copied,
-              );
-            },
+          type: 'button',
+          className: 'btn btn-outline btn-xs',
+          text: '單獨重設此學號碼',
+          onClick: () => {
+            const seatNo = Number(seatSelect.value);
+            if (!Number.isInteger(seatNo)) {
+              return;
+            }
+            const seatKey = formatSeatKey(cid, seatNo);
+            openConfirmModal(
+              `重設 ${seatKey} 獨立手冊碼？`,
+              `重設後 ${seatKey} 舊手冊碼即時作廢，其餘家庭完全不受影響。`,
+              '確認重設',
+              async () => {
+                try {
+                  const res = await api.resetSingleSeatCode({ classId: cid, seatNo });
+                  openOneTimeCodeModal({
+                    title: `${res.seatKey || seatKey} 新手冊家庭碼`,
+                    desc: '此碼僅顯示一次，請抄錄於學生手冊或轉交班主任，完成後關閉清除畫面。',
+                    label: `${res.seatKey || seatKey} 專用 6 位手冊碼`,
+                    code: res.newCode,
+                  });
+                  await refreshStaffDashboard();
+                } catch (err) {
+                  showToast(err?.message || '重設失敗。', true);
+                }
+              },
+            );
           },
         }),
       ),
     );
-  });
-
-  wrap.replaceChildren(...cards.filter(Boolean));
+    container.appendChild(card);
+  }
 }
 
-function renderAdminView() {
-  const lockGate = byId('admin-lock-gate');
-  const workspace = byId('admin-workspace');
-  if (!lockGate || !workspace) {
+function renderAdminStaffSlots() {
+  const list = byId('admin-staff-slots-list');
+  clear(list);
+  const slots = Array.isArray(state.dashboard?.staffSlots) ? state.dashboard.staffSlots : [];
+  if (slots.length === 0) {
+    list.appendChild(el('div', { className: 'empty-state', text: '未讀取到教職員崗位資料。' }));
     return;
   }
 
-  lockGate.hidden = ui.adminUnlocked;
-  workspace.hidden = !ui.adminUnlocked;
-  if (!ui.adminUnlocked) {
-    return;
+  for (const slot of slots) {
+    const roleLabel = slot.role === 'admin' ? '校務處管理權限' : CLASS_IDS.includes(slot.scope) ? `${slot.scope} 班主任權限` : '校隊老師權限';
+    const isSelf = state.session && state.session.slotId === slot.slotId;
+    list.appendChild(
+      el(
+        'div',
+        { className: 'admin-list-item' },
+        el(
+          'div',
+          { className: 'admin-item-copy' },
+          el(
+            'div',
+            { className: 'badge-row' },
+            el('span', { className: slot.role === 'admin' ? 'badge badge-notice' : 'badge badge-readonly', text: roleLabel }),
+            isSelf ? el('span', { className: 'badge badge-warning', text: '現正登入的崗位' }) : null,
+          ),
+          el('strong', { text: slot.label }),
+          el('p', { className: 'notice-meta-line', text: slot.updatedAtMs ? `上次重設：${formatHkTimestamp(slot.updatedAtMs)}` : '' }),
+        ),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-outline btn-xs',
+          text: '重設此崗位碼',
+          onClick: () => {
+            const extra = isSelf ? '（注意：您正使用此崗位登入，重設後須改用新碼重新登入！）' : '';
+            openConfirmModal(
+              `重設「${slot.label}」崗位碼？`,
+              `重設後舊碼即時失效並強制登出舊裝置，新碼只會於畫面顯示一次。${extra}`,
+              '確認重設崗位碼',
+              async () => {
+                try {
+                  const res = await api.resetStaffCode({ slotId: slot.slotId });
+                  openOneTimeCodeModal({
+                    title: `${res.label || slot.label} 新崗位碼`,
+                    desc: '此碼僅顯示一次且無法反查，請立即妥善抄錄或交予相關教職員，完成後按「已完成，清除畫面」。',
+                    label: `${res.label || slot.label} 專用登入碼`,
+                    code: res.newCode,
+                  });
+                  if (isSelf) {
+                    state.session = null;
+                    state.dashboard = null;
+                    renderHeaderChrome();
+                  } else {
+                    await refreshStaffDashboard();
+                    renderAdminStaffSlots();
+                  }
+                } catch (err) {
+                  showToast(err?.message || '重設失敗。', true);
+                }
+              },
+            );
+          },
+        }),
+      ),
+    );
   }
-
-  byId('btn-stage-1')?.classList.toggle('is-active', ui.state.stage === 1);
-  byId('btn-stage-2')?.classList.toggle('is-active', ui.state.stage === 2);
-
-  const logoBtn = byId('btn-toggle-logo');
-  if (logoBtn) {
-    logoBtn.textContent = ui.state.showLogo ? '目前：開啟（按此關閉）' : '目前：關閉（按此開啟）';
-  }
-  const demoBtn = byId('btn-toggle-demo');
-  if (demoBtn) {
-    demoBtn.textContent = ui.state.showDemoBadge ? '目前：顯示示範版標示（按此關閉）' : '目前：已隱藏（正式模式・按此重開）';
-  }
-
-  const postWipe = byId('admin-post-wipe-notice');
-  if (postWipe) {
-    postWipe.hidden = !ui.postWipeVisible;
-  }
-
-  renderAdminOptionsEditor();
-  renderAdminExistingNotices();
-  renderAdminExceptions();
-  renderAdminClasses();
 }
 
-function renderAll() {
-  if (!ui.state) {
+function renderAdminDisplayAndLogs() {
+  const settings = state.dashboard?.settings || state.settings;
+  byId('btn-toggle-logo').textContent = settings.showLogo ? '已開啟（按此改用純文字校章）' : '已關閉（按此顯示官方校徽）';
+  byId('btn-toggle-demo').textContent = settings.showDemoBadge ? '已開啟（按此關閉試用標示）' : '已關閉（按此顯示試用標示）';
+
+  const box = byId('admin-audit-logs-list');
+  clear(box);
+  const logs = Array.isArray(state.dashboard?.auditLogs) ? state.dashboard.auditLogs : [];
+
+  if (logs.length === 0) {
+    box.appendChild(el('div', { className: 'empty-state', text: '暫無操作紀錄。' }));
     return;
   }
-  renderChrome();
-  if (ui.activeView === 'parent') {
+
+  const tbody = el('tbody');
+  for (const log of logs.slice(0, 50)) {
+    const actionLabel = AUDIT_ACTION_LABELS[log.action] || log.action || '';
+    tbody.appendChild(
+      el(
+        'tr',
+        {},
+        el('td', { className: 'seat-key-cell', text: formatHkTimestamp(log.createdAtMs) }),
+        el('td', { text: log.actorLabel || '' }),
+        el('td', { text: actionLabel }),
+        el('td', { text: log.detail || '' }),
+      ),
+    );
+  }
+  box.appendChild(
+    el(
+      'table',
+      { className: 'tally-table' },
+      el('thead', {}, el('tr', {}, el('th', { text: '時間' }), el('th', { text: '崗位' }), el('th', { text: '動作' }), el('th', { text: '摘要' }))),
+      tbody,
+    ),
+  );
+}
+
+function renderAdminWorkspace() {
+  if (!state.session || !state.dashboard) {
+    return;
+  }
+  byId('admin-workspace-title').textContent = `${state.session.label}控制台`;
+  byId('admin-sync-time').textContent = state.staffLastSyncMs ? formatHkClockTime(state.staffLastSyncMs) : '--:--:--';
+  setAdminTab(state.adminTab);
+  renderAdminMatrix();
+  renderAdminNoticesList();
+  renderAdminScheduleSection();
+  renderAdminClassesSettings();
+  renderAdminStaffSlots();
+  renderAdminDisplayAndLogs();
+}
+
+function renderActiveStaffView() {
+  if (!state.session) {
+    setView('parent');
     renderParentView();
-  } else if (ui.activeView === 'teacher') {
-    renderTeacherView();
-  } else if (ui.activeView === 'admin') {
-    renderAdminView();
-  }
-}
-
-/* =========================================================
- * 事件綁定與初始化
- * ========================================================= */
-function wireGradeCheckboxGroup(allCheckboxId, itemSelector) {
-  const allCb = byId(allCheckboxId);
-  const itemCbs = () => [...document.querySelectorAll(itemSelector)];
-  if (!allCb) {
     return;
   }
-  allCb.addEventListener('change', () => {
-    for (const cb of itemCbs()) {
-      cb.checked = allCb.checked;
-    }
-  });
-  for (const cb of itemCbs()) {
-    cb.addEventListener('change', () => {
-      allCb.checked = itemCbs().every((c) => c.checked);
-    });
+  if (state.session.role === 'admin') {
+    renderAdminWorkspace();
+  } else {
+    renderTeacherWorkspace();
   }
 }
 
-function getCheckedGrades(itemSelector) {
-  return [...document.querySelectorAll(itemSelector)]
-    .filter((cb) => cb.checked)
-    .map((cb) => Number(cb.value))
-    .filter((g) => Number.isInteger(g) && g >= 1 && g <= 6);
-}
-
-function resetNoticeComposerForm() {
-  const form = byId('admin-notice-form');
-  if (form) {
-    form.reset();
+async function refreshStaffDashboard() {
+  if (!state.session) {
+    return;
   }
-  const allCb = byId('admin-grade-all');
-  if (allCb) {
-    allCb.checked = true;
+  const data = await api.getStaffDashboard();
+  syncServerClock(data.serverTimeMs, 'staff');
+  state.dashboard = data;
+  if (data.staffSession) {
+    state.session = data.staffSession;
   }
-  for (const cb of document.querySelectorAll('.admin-grade-cb')) {
-    cb.checked = true;
-  }
-  ui.adminOptionsDraft = [...REPLY_PRESETS.yesno];
-  const replyPanel = byId('admin-reply-config');
-  if (replyPanel) {
-    replyPanel.hidden = true;
-  }
-  const deadlineInput = byId('admin-notice-deadline');
-  if (deadlineInput) {
-    deadlineInput.value = toHkDatetimeLocalValue(Date.now() + 48 * 60 * 60 * 1000);
-  }
-  for (const errId of ['admin-pdf-live-error', 'admin-body-live-error', 'admin-notice-error']) {
-    const errEl = byId(errId);
-    if (errEl) {
-      errEl.hidden = true;
-      errEl.textContent = '';
-    }
-  }
-  renderAdminOptionsEditor();
-}
-
-function wireEvents() {
-  byId('school-logo-img')?.addEventListener('error', () => {
-    ui.logoFailed = true;
-    renderChrome();
-  });
-
-  for (const navBtn of document.querySelectorAll('[data-nav-view]')) {
-    navBtn.addEventListener('click', () => {
-      setActiveView(navBtn.getAttribute('data-nav-view'));
-    });
-  }
-
-  for (const demoBtn of document.querySelectorAll('[data-demo-view]')) {
-    demoBtn.addEventListener('click', () => {
-      const target = demoBtn.getAttribute('data-demo-view');
-      if (target === 'teacher') {
-        ui.teacherUnlocked = true;
-        showToast('已透過示範導覽一撳開啟「老師純睇點算頁」（零修改權限）。');
-      } else if (target === 'admin') {
-        ui.adminUnlocked = true;
-        ui.adminPasscode = DEMO_PASSCODES.officePublish;
-        showToast('已透過示範導覽一撳開啟「校務處 3 格發佈頁」。');
-      }
-      setActiveView(target);
-    });
-  }
-
-  byId('btn-reset-demo')?.addEventListener('click', async () => {
-    const res = await store.resetDemoData();
-    if (res.ok) {
-      ui.state = res.state;
-      ui.draftOptionByNotice = {};
-      ui.postWipeVisible = false;
-      showToast('已還原全部模擬示範數據。');
-      renderAll();
-    }
-  });
-
-  // 畫面 1：篩選 & 綁定學號
-  byId('parent-filter-my-grade')?.addEventListener('change', (event) => {
-    ui.filterParentByGrade = Boolean(event.target.checked);
-    renderParentNotices();
-  });
-
-  byId('btn-open-bind')?.addEventListener('click', () => {
-    ui.bindFormOpen = !ui.bindFormOpen;
-    const errEl = byId('bind-error');
-    if (errEl) {
-      errEl.hidden = true;
-    }
-    renderSiblingToolbar();
-    if (ui.bindFormOpen) {
-      byId('bind-code')?.focus();
-    }
-  });
-
-  byId('btn-cancel-bind')?.addEventListener('click', () => {
-    ui.bindFormOpen = false;
-    const errEl = byId('bind-error');
-    if (errEl) {
-      errEl.hidden = true;
-    }
-    renderSiblingToolbar();
-  });
-
-  byId('bind-class')?.addEventListener('change', () => {
-    updateBindSeatOptions();
-  });
-
-  byId('bind-seat')?.addEventListener('change', () => {
-    updateBindConfirmationLabel(true);
-  });
-
-  byId('bind-student-form')?.addEventListener('submit', (event) => {
-    event.preventDefault();
-    const errEl = byId('bind-error');
-    const classId = byId('bind-class').value;
-    const seatNo = Number(byId('bind-seat').value);
-    const codeInput = byId('bind-code').value.trim().toUpperCase();
-    const confirmed = byId('bind-confirm-check').checked;
-
-    const showBindErr = (msg) => {
-      errEl.textContent = msg;
-      errEl.hidden = false;
+  if (data.settings) {
+    state.settings = {
+      showLogo: Boolean(data.settings.showLogo),
+      showDemoBadge: Boolean(data.settings.showDemoBadge),
+      regularSchedule: {
+        ...DEFAULT_REGULAR_SCHEDULE,
+        ...(data.settings.regularSchedule || {}),
+      },
     };
+  }
+  renderHeaderChrome();
+}
 
-    const classCfg = ui.state.classes?.[classId];
-    if (!classCfg) {
-      showBindErr('請選擇有效班別。');
-      return;
-    }
-    if (!getActiveSeats(classCfg).includes(seatNo)) {
-      showBindErr('所選學號無效或屬退學空號，請重新選擇。');
-      return;
-    }
-    if (!verifyClassCode(ui.state, classId, codeInput)) {
-      showBindErr(`${classId} 班共用班碼不正確，請重新核對（4 位英數）。`);
-      return;
-    }
-    if (!confirmed) {
-      showBindErr(`請先勾選確認「你所選學號係 ${classId} 班 ${seatNo} 號」。`);
-      return;
-    }
-
-    errEl.hidden = true;
-    const seatKey = formatSeatKey(classId, seatNo);
-    const existingIdx = ui.boundStudents.findIndex((s) => s.seatKey === seatKey);
-    const entry = { classId, seatNo, seatKey, classCode: codeInput };
-    if (existingIdx >= 0) {
-      ui.boundStudents[existingIdx] = entry;
+async function enterStaffWorkspace() {
+  if (!state.session) {
+    setView('staff-login');
+    return;
+  }
+  try {
+    await refreshStaffDashboard();
+    if (state.session.role === 'admin') {
+      adminFormCtrl.reset();
+      setView('admin');
+      renderAdminWorkspace();
     } else {
-      ui.boundStudents.push(entry);
+      teacherFormCtrl.reset();
+      setView('teacher');
+      renderTeacherWorkspace();
     }
-    ui.activeStudentKey = seatKey;
-    ui.selectedGrade = classCfg.grade;
-    ui.bindFormOpen = false;
-    byId('bind-code').value = '';
-    byId('bind-confirm-check').checked = false;
-    saveBoundStudents();
-    showToast(`已綁定學號 ${seatKey}，現可直接於通告下方簽署回條。`);
+  } catch (err) {
+    if (err && err.status === 401) {
+      state.session = null;
+      state.dashboard = null;
+      setView('staff-login');
+      showToast('登入已過期，請重新輸入崗位碼。', true);
+    } else {
+      showToast(err?.message || '無法讀取工作台資料。', true);
+    }
+  }
+}
+
+async function handleLogout() {
+  try {
+    await api.logoutStaff();
+  } catch {
+    state.session = null;
+  }
+  state.session = null;
+  state.dashboard = null;
+  setView('parent');
+  renderParentView();
+  showToast('已安全登出教職員工作台。');
+}
+
+function updateWipeConfirmButton() {
+  const checked = byId('admin-wipe-checkbox').checked;
+  const code = byId('admin-wipe-confirm-code').value.trim();
+  byId('btn-confirm-wipe').disabled = !(checked && code.length >= 4);
+}
+
+function bindStaticEvents() {
+  window.addEventListener('afterprint', clearPrintMode);
+
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      if (!byId('confirm-modal').hidden) {
+        closeConfirmModal();
+      } else if (!byId('secret-modal').hidden) {
+        closeSecretModal();
+      }
+    }
+  });
+
+  byId('school-logo-img').addEventListener('error', () => {
+    byId('school-logo-img').dataset.loadFailed = '1';
+    renderHeaderChrome();
+  });
+
+  const toggleScamDetail = () => {
+    const detail = byId('anti-scam-detail');
+    const btn = byId('btn-toggle-scam-detail');
+    const nextOpen = detail.hidden;
+    detail.hidden = !nextOpen;
+    btn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+    btn.textContent = nextOpen ? '收起' : '詳情';
+  };
+  byId('btn-toggle-scam-detail').addEventListener('click', toggleScamDetail);
+  byId('anti-scam-summary-trigger').addEventListener('click', (ev) => {
+    if (ev.target.closest('a')) {
+      return;
+    }
+    toggleScamDetail();
+  });
+
+  byId('btn-header-staff-entry').addEventListener('click', () => {
+    setFormError('staff-login-error', '');
+    setView('staff-login');
+    byId('staff-code-input').focus();
+  });
+
+  byId('btn-header-toggle-view').addEventListener('click', async () => {
+    if (!state.session) {
+      setView('staff-login');
+      return;
+    }
+    if (state.view === 'parent') {
+      await enterStaffWorkspace();
+    } else {
+      setView('parent');
+      renderParentView();
+    }
+  });
+
+  byId('btn-header-logout').addEventListener('click', handleLogout);
+
+  byId('btn-toggle-bind-form').addEventListener('click', () => {
+    state.parentBindFormOpen = !state.parentBindFormOpen;
+    setFormError('bind-seat-error', '');
+    renderParentBindStrip();
+    if (state.parentBindFormOpen) {
+      byId('bind-seat-code').focus();
+    }
+  });
+
+  byId('btn-bind-cancel').addEventListener('click', () => {
+    state.parentBindFormOpen = false;
+    setFormError('bind-seat-error', '');
+    renderParentBindStrip();
+  });
+
+  byId('bind-seat-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    setFormError('bind-seat-error', '');
+    const input = byId('bind-seat-code');
+    const code = input.value.trim().toUpperCase().replace(/[\s-]+/g, '');
+    if (code.length < 4) {
+      setFormError('bind-seat-error', '請輸入學生手冊上的 6 位家庭碼。');
+      return;
+    }
+    if (state.parentSeats.length >= MAX_SIBLINGS) {
+      setFormError('bind-seat-error', `同一部手機最多可綁定 ${MAX_SIBLINGS} 名弟妹學號。`);
+      return;
+    }
+
+    const submitBtn = byId('btn-bind-submit');
+    submitBtn.disabled = true;
+    submitBtn.textContent = '核對中…';
+    try {
+      const res = await api.bindParentSeat({ seatCode: code });
+      const seat = res.seat;
+      if (!seat || !seat.seatKey || !seat.seatGrant) {
+        throw new Error('系統回應資料不完整，請重試。');
+      }
+      state.parentSeats = state.parentSeats.filter((s) => s.seatKey !== seat.seatKey);
+      state.parentSeats.push({
+        seatKey: seat.seatKey,
+        classId: seat.classId,
+        seatNo: Number(seat.seatNo),
+        grade: Number(seat.grade) || classIdToGrade(seat.classId),
+        seatGrant: seat.seatGrant,
+      });
+      state.activeSeatKey = seat.seatKey;
+      state.parentSelectedClass = seat.classId;
+      state.parentBindFormOpen = false;
+      state.parentInvalidatedSeats = state.parentInvalidatedSeats.filter((k) => k !== seat.seatKey);
+      input.value = '';
+      saveParentSeatsToStorage();
+      await refreshParentMyReplies();
+      renderParentView();
+      showToast(`已綁定學號 ${seat.seatKey}（免填姓名）。`);
+    } catch (err) {
+      setFormError('bind-seat-error', err?.message || '手冊碼未能核對，請檢查後重試。');
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = '綁定';
+    }
+  });
+
+  for (const btn of document.querySelectorAll('[data-parent-filter]')) {
+    btn.addEventListener('click', () => {
+      state.parentFilter = btn.dataset.parentFilter;
+      renderParentNotices();
+    });
+  }
+
+  byId('btn-parent-refresh').addEventListener('click', async () => {
+    const btn = byId('btn-parent-refresh');
+    btn.disabled = true;
+    try {
+      await Promise.all([refreshPublicData(), refreshParentMyReplies()]);
+      renderParentView();
+      showToast('已同步最新校務通告及功課。');
+    } catch (err) {
+      showToast(err?.message || '刷新失敗，請檢查網絡連線。', true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  byId('btn-staff-login-back').addEventListener('click', () => {
+    setView('parent');
     renderParentView();
   });
 
-  // 畫面 2：老師解鎖與純睇控制
-  byId('teacher-unlock-form')?.addEventListener('submit', (event) => {
-    event.preventDefault();
-    const input = byId('teacher-passcode-input');
-    const errEl = byId('teacher-unlock-error');
+  byId('staff-login-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    setFormError('staff-login-error', '');
+    const input = byId('staff-code-input');
     const code = input.value.trim();
-    if (!store.verifyTeacherPasscode(code)) {
-      errEl.textContent = '老師純睇碼不正確，請重新輸入。';
-      errEl.hidden = false;
+    if (!code) {
+      setFormError('staff-login-error', '請輸入教職員崗位碼。');
       return;
     }
-    errEl.hidden = true;
-    input.value = '';
-    ui.teacherUnlocked = true;
-    showToast('已進入老師純睇點算頁（零修改權限）。');
-    renderTeacherView();
-  });
-
-  byId('btn-lock-teacher')?.addEventListener('click', () => {
-    ui.teacherUnlocked = false;
-    showToast('已鎖定老師純睇點算頁。');
-    renderTeacherView();
-  });
-
-  byId('teacher-class-select')?.addEventListener('change', (event) => {
-    ui.selectedTeacherClass = event.target.value;
-    syncUrlWithView();
-    renderTeacherView();
-  });
-
-  byId('teacher-notice-select')?.addEventListener('change', (event) => {
-    ui.selectedTeacherNoticeId = event.target.value;
-    renderTeacherView();
-  });
-
-  byId('btn-copy-teacher-bookmark')?.addEventListener('click', async () => {
-    const bookmarkUrl = new URL(window.location.href);
-    bookmarkUrl.searchParams.set('view', 'teacher');
-    bookmarkUrl.searchParams.set('class', ui.selectedTeacherClass);
-    const copied = await copyTextSafe(bookmarkUrl.toString());
-    showToast(
-      copied
-        ? `已複製 ${ui.selectedTeacherClass} 班專屬純睇書籤連結！`
-        : `請手動收藏此連結：${bookmarkUrl.toString()}`,
-      !copied,
-    );
-  });
-
-  // 畫面 3：校務處解鎖與控制
-  byId('admin-unlock-form')?.addEventListener('submit', (event) => {
-    event.preventDefault();
-    const input = byId('admin-passcode-input');
-    const errEl = byId('admin-unlock-error');
-    const code = input.value.trim();
-    if (!store.verifyPublisherPasscode(code)) {
-      errEl.textContent = '校務處發佈碼不正確，請重新輸入。';
-      errEl.hidden = false;
-      return;
-    }
-    errEl.hidden = true;
-    input.value = '';
-    ui.adminUnlocked = true;
-    ui.adminPasscode = code;
-    showToast('已解鎖校務處 3 格發佈及管理頁。');
-    renderAdminView();
-  });
-
-  byId('btn-lock-admin')?.addEventListener('click', () => {
-    ui.adminUnlocked = false;
-    ui.adminPasscode = '';
-    showToast('已鎖定校務處管理頁。');
-    renderAdminView();
-  });
-
-  byId('btn-stage-1')?.addEventListener('click', async () => {
-    if (ui.state.stage === 1) return;
-    await commitAdminMutation({ ...ui.state, stage: 1 }, '已切換至「第一階段（純睇定心板・零通行碼）」。');
-  });
-
-  byId('btn-stage-2')?.addEventListener('click', async () => {
-    if (ui.state.stage === 2) return;
-    await commitAdminMutation({ ...ui.state, stage: 2 }, '已切換至「第二階段（開啟 12 組班碼低風險回條）」。');
-  });
-
-  byId('btn-toggle-logo')?.addEventListener('click', async () => {
-    const nextShow = !ui.state.showLogo;
-    await commitAdminMutation(
-      { ...ui.state, showLogo: nextShow },
-      nextShow ? '已開啟嶺小官方校徽顯示。' : '已關閉官方校徽（改以簡潔純文字「嶺小」顯示）。',
-    );
-  });
-
-  byId('btn-toggle-demo')?.addEventListener('click', async () => {
-    const nextDemo = !ui.state.showDemoBadge;
-    await commitAdminMutation(
-      { ...ui.state, showDemoBadge: nextDemo },
-      nextDemo ? '已重新開啟示範版標示與導覽列。' : '已關閉示範版標示（進入校方正式顯示外觀）。',
-    );
-  });
-
-  wireGradeCheckboxGroup('admin-grade-all', '.admin-grade-cb');
-  wireGradeCheckboxGroup('exc-grade-all', '.exc-grade-cb');
-
-  byId('admin-notice-pdf-url')?.addEventListener('input', (event) => {
-    const val = event.target.value.trim();
-    const errEl = byId('admin-pdf-live-error');
-    if (val && !isSafeSchoolUrl(val)) {
-      errEl.textContent = '即時攔截：官方通告連結只限學校網站（https://www.luaaps.edu.hk/...），嚴禁貼上其他網站。';
-      errEl.hidden = false;
-    } else {
-      errEl.hidden = true;
-      errEl.textContent = '';
+    const btn = byId('btn-staff-login-submit');
+    btn.disabled = true;
+    btn.textContent = '驗證中…';
+    try {
+      const res = await api.loginStaff({ code });
+      input.value = '';
+      state.session = res.session;
+      await enterStaffWorkspace();
+      showToast(`歡迎登入，${res.session.label}。`);
+    } catch (err) {
+      setFormError('staff-login-error', err?.message || '登入失敗，請檢查崗位碼。');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '登入工作台';
     }
   });
 
-  byId('admin-notice-body')?.addEventListener('input', (event) => {
-    const val = event.target.value;
-    const errEl = byId('admin-body-live-error');
-    if (EXTERNAL_LINK_RE.test(val)) {
-      errEl.textContent = '即時攔截：為防釣魚騙案，通告純文字內不可貼上任何外部網址或連結。';
-      errEl.hidden = false;
-    } else {
-      errEl.hidden = true;
-      errEl.textContent = '';
+  byId('btn-teacher-refresh').addEventListener('click', async () => {
+    const btn = byId('btn-teacher-refresh');
+    btn.disabled = true;
+    try {
+      await refreshStaffDashboard();
+      renderTeacherWorkspace();
+      showToast('已刷新本班最新回條及事項。');
+    } catch (err) {
+      showToast(err?.message || '刷新失敗。', true);
+    } finally {
+      btn.disabled = false;
     }
   });
 
-  for (const radio of document.querySelectorAll('input[name="admin-has-reply"]')) {
-    radio.addEventListener('change', (event) => {
-      const hasReply = event.target.value === 'yes';
-      byId('admin-reply-config').hidden = !hasReply;
-      if (hasReply && !byId('admin-notice-deadline').value) {
-        byId('admin-notice-deadline').value = toHkDatetimeLocalValue(Date.now() + 48 * 60 * 60 * 1000);
-      }
-    });
-  }
-
-  for (const presetBtn of document.querySelectorAll('[data-reply-preset]')) {
-    presetBtn.addEventListener('click', () => {
-      const key = presetBtn.getAttribute('data-reply-preset');
-      if (REPLY_PRESETS[key]) {
-        ui.adminOptionsDraft = [...REPLY_PRESETS[key]];
-        renderAdminOptionsEditor();
-      }
-    });
-  }
-
-  byId('btn-add-option')?.addEventListener('click', () => {
-    if (ui.adminOptionsDraft.length < 4) {
-      ui.adminOptionsDraft.push('');
-      renderAdminOptionsEditor();
-    }
-  });
-
-  byId('btn-reset-notice-form')?.addEventListener('click', () => {
-    resetNoticeComposerForm();
-  });
-
-  byId('admin-notice-form')?.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const errEl = byId('admin-notice-error');
-    const hasReply = document.querySelector('input[name="admin-has-reply"]:checked')?.value === 'yes';
-    const deadlineMs = hasReply ? parseHkDatetimeLocalToMs(byId('admin-notice-deadline').value) : 0;
-
-    const rawInput = {
-      title: byId('admin-notice-title').value,
-      grades: getCheckedGrades('.admin-grade-cb'),
-      pdfUrl: byId('admin-notice-pdf-url').value,
-      bodyText: byId('admin-notice-body').value,
-      hasReply,
-      replyMode: hasReply ? byId('admin-reply-mode').value : 'none',
-      options: hasReply ? ui.adminOptionsDraft : [],
-      deadlineMs,
-      createdAtMs: Date.now(),
-    };
-
-    const validated = validateNoticeInput(rawInput);
-    if (!validated.ok) {
-      errEl.textContent = validated.error;
-      errEl.hidden = false;
-      return;
-    }
-
-    errEl.hidden = true;
-    const nextNotices = [validated.notice, ...(Array.isArray(ui.state.notices) ? ui.state.notices : [])];
-    const ok = await commitAdminMutation(
-      { ...ui.state, notices: nextNotices },
-      `已成功發佈通告「${validated.notice.title}」！`,
-    );
-    if (ok) {
-      resetNoticeComposerForm();
-    }
-  });
-
-  byId('admin-exception-form')?.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const errEl = byId('admin-exception-error');
-    const dateStr = byId('exc-date').value.trim();
-    const dismissalTime = byId('exc-dismissal').value.trim();
-    const uniform = byId('exc-uniform').value.trim();
-    const note = byId('exc-note').value.trim();
-    const grades = getCheckedGrades('.exc-grade-cb');
-
-    const fail = (msg) => {
-      errEl.textContent = msg;
-      errEl.hidden = false;
-    };
-
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-      fail('請選擇有效的特別放學日期。');
-      return;
-    }
-    if (!dismissalTime || !uniform) {
-      fail('請填寫特別放學時間及衣著安排。');
-      return;
-    }
-    if (EXTERNAL_LINK_RE.test(`${dismissalTime} ${uniform} ${note}`)) {
-      fail('特別放學說明不可包含網址連結。');
-      return;
-    }
-    if (grades.length === 0) {
-      fail('請至少選擇一個適用年級。');
-      return;
-    }
-
-    errEl.hidden = true;
-    const entry = {
-      id: `EX-${Date.now()}`,
-      dateStr,
-      grades,
-      dismissalTime,
-      uniform,
-      note,
-    };
-    const nextExceptions = [...(Array.isArray(ui.state.scheduleExceptions) ? ui.state.scheduleExceptions : []), entry];
-    const ok = await commitAdminMutation(
-      { ...ui.state, scheduleExceptions: nextExceptions },
-      `已新增特別放學日 ${dateStr}（過日會自動還原常規時間）。`,
-    );
-    if (ok) {
-      byId('admin-exception-form').reset();
-      byId('exc-grade-all').checked = true;
-      for (const cb of document.querySelectorAll('.exc-grade-cb')) {
-        cb.checked = true;
-      }
-    }
-  });
-
-  byId('btn-print-handover')?.addEventListener('click', () => {
+  byId('btn-teacher-print').addEventListener('click', () => {
+    clearPrintMode();
     window.print();
   });
 
-  byId('btn-open-wipe')?.addEventListener('click', () => {
-    byId('admin-wipe-confirm-box').hidden = false;
-    byId('admin-wipe-checkbox').checked = false;
-    byId('btn-confirm-wipe').disabled = true;
+  byId('btn-teacher-to-parent').addEventListener('click', () => {
+    setView('parent');
+    renderParentView();
+  });
+  byId('btn-teacher-logout').addEventListener('click', handleLogout);
+
+  byId('teacher-tally-notice-select').addEventListener('change', (ev) => {
+    state.teacherTallyNoticeId = ev.target.value;
+    renderTeacherWorkspace();
   });
 
-  byId('admin-wipe-checkbox')?.addEventListener('change', (event) => {
-    byId('btn-confirm-wipe').disabled = !event.target.checked;
-  });
-
-  byId('btn-cancel-wipe')?.addEventListener('click', () => {
-    byId('admin-wipe-confirm-box').hidden = true;
-    byId('admin-wipe-checkbox').checked = false;
-    byId('btn-confirm-wipe').disabled = true;
-  });
-
-  byId('btn-confirm-wipe')?.addEventListener('click', async () => {
-    const cleanState = createCleanEmptyState(ui.state);
-    const res = await store.wipeAllRecords(ui.adminPasscode, cleanState);
-    if (!res.ok) {
-      showToast(res.error || '清空失敗，請檢查校務處發佈碼。', true);
+  byId('btn-teacher-reset-seat').addEventListener('click', () => {
+    if (!state.session || !CLASS_IDS.includes(state.session.scope)) {
       return;
     }
-    ui.state = res.state;
-    ui.draftOptionByNotice = {};
-    ui.postWipeVisible = true;
-    byId('admin-wipe-confirm-box').hidden = true;
+    const classId = state.session.scope;
+    const seatNo = Number(byId('teacher-reset-seat-select').value);
+    if (!Number.isInteger(seatNo)) {
+      return;
+    }
+    const seatKey = formatSeatKey(classId, seatNo);
+    openConfirmModal(
+      `重設 ${seatKey} 手冊碼？`,
+      `重設後 ${seatKey} 舊碼即時作廢，其餘家庭完全不受影響。`,
+      '確認重設',
+      async () => {
+        try {
+          const res = await api.resetSingleSeatCode({ classId, seatNo });
+          openOneTimeCodeModal({
+            title: `${res.seatKey || seatKey} 新手冊碼`,
+            desc: '此碼僅顯示一次，請即抄寫於學生手冊並按「已完成，清除畫面」。',
+            label: `${res.seatKey || seatKey} 專用 6 位手冊碼`,
+            code: res.newCode,
+          });
+          await refreshStaffDashboard();
+        } catch (err) {
+          showToast(err?.message || '重設失敗。', true);
+        }
+      },
+    );
+  });
+
+  byId('btn-teacher-batch-slips').addEventListener('click', () => {
+    if (!state.session || !CLASS_IDS.includes(state.session.scope)) {
+      return;
+    }
+    const classId = state.session.scope;
+    openConfirmModal(
+      `為 ${classId} 班產生全新 A4 手冊碼紙條？`,
+      `此舉會為 ${classId} 班所有有效學號產生新 6 位手冊碼（全班舊碼即時作廢），方便一次列印剪貼入手冊。`,
+      '確認產生並預覽列印',
+      async () => {
+        try {
+          const res = await api.generateClassSeatSlips({ classId });
+          openSlipsPreviewModal(res.classId || classId, res.slips || []);
+          await refreshStaffDashboard();
+        } catch (err) {
+          showToast(err?.message || '產生紙條失敗。', true);
+        }
+      },
+    );
+  });
+
+  byId('btn-admin-refresh').addEventListener('click', async () => {
+    try {
+      await refreshStaffDashboard();
+      renderAdminWorkspace();
+      showToast('已刷新全校最新數據。');
+    } catch (err) {
+      showToast(err?.message || '刷新失敗。', true);
+    }
+  });
+  byId('btn-admin-to-parent').addEventListener('click', () => {
+    setView('parent');
+    renderParentView();
+  });
+  byId('btn-admin-logout').addEventListener('click', handleLogout);
+
+  byId('admin-tab-daily').addEventListener('click', () => setAdminTab('daily'));
+  byId('admin-tab-settings').addEventListener('click', () => setAdminTab('settings'));
+
+  byId('admin-matrix-notice-select').addEventListener('change', (ev) => {
+    state.adminMatrixNoticeId = ev.target.value;
+    state.adminMatrixSelectedClass = '';
+    renderAdminMatrix();
+  });
+
+  byId('btn-admin-matrix-refresh').addEventListener('click', async () => {
+    try {
+      await refreshStaffDashboard();
+      renderAdminWorkspace();
+      showToast('已更新 12 班回條完成度。');
+    } catch (err) {
+      showToast(err?.message || '刷新失敗。', true);
+    }
+  });
+
+  byId('btn-admin-matrix-csv').addEventListener('click', () => {
+    const notices = Array.isArray(state.dashboard?.notices) ? state.dashboard.notices : [];
+    const notice = notices.find((n) => n.id === state.adminMatrixNoticeId);
+    if (!notice) {
+      return;
+    }
+    const csv = buildTallyCsv(notice, toClassesMap(state.dashboard?.classes), state.dashboard?.replies || [], 'ALL');
+    downloadTextFile(`luaaps-all-${notice.id}.csv`, csv, 'text/csv;charset=utf-8');
+  });
+
+  byId('btn-admin-target-all').addEventListener('click', () => setCheckedClasses('admin-notice-class-cb', CLASS_IDS));
+  byId('btn-admin-target-clear').addEventListener('click', () => setCheckedClasses('admin-notice-class-cb', []));
+  byId('btn-exc-target-all').addEventListener('click', () => setCheckedClasses('exc-class-cb', CLASS_IDS));
+
+  byId('admin-regular-schedule-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    setFormError('admin-regular-error', '');
+    const regularSchedule = {
+      monToThu: byId('reg-mon-thu').value.trim() || DEFAULT_REGULAR_SCHEDULE.monToThu,
+      monToThuDismissal: byId('reg-mon-thu-dismissal').value.trim() || DEFAULT_REGULAR_SCHEDULE.monToThuDismissal,
+      friday: byId('reg-friday').value.trim() || DEFAULT_REGULAR_SCHEDULE.friday,
+      fridayDismissal: byId('reg-friday-dismissal').value.trim() || DEFAULT_REGULAR_SCHEDULE.fridayDismissal,
+      weekendLabel: DEFAULT_REGULAR_SCHEDULE.weekendLabel,
+      uniformNote: byId('reg-uniform-note').value.trim() || DEFAULT_REGULAR_SCHEDULE.uniformNote,
+      defaultNote: byId('reg-default-note').value.trim() || DEFAULT_REGULAR_SCHEDULE.defaultNote,
+    };
+    if (
+      hasExternalLink(regularSchedule.uniformNote) ||
+      hasExternalLink(regularSchedule.defaultNote)
+    ) {
+      setFormError('admin-regular-error', '常規時間及校服說明不可包含網址連結。');
+      return;
+    }
+    try {
+      await api.updateSettings({ regularSchedule });
+      showToast('已更新常規上課時間及校服提示。');
+      await Promise.all([refreshStaffDashboard(), refreshPublicData()]);
+      renderAdminWorkspace();
+    } catch (err) {
+      setFormError('admin-regular-error', err?.message || '儲存常規時間失敗。');
+    }
+  });
+
+  byId('btn-cancel-exc-edit').addEventListener('click', () => {
+    state.adminEditingExceptionId = '';
+    byId('admin-exc-edit-banner').hidden = true;
+    byId('admin-exception-form').reset();
+    setCheckedClasses('exc-class-cb', CLASS_IDS);
+    setFormError('admin-exception-error', '');
+  });
+
+  byId('admin-exception-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    setFormError('admin-exception-error', '');
+    const raw = {
+      id: state.adminEditingExceptionId || undefined,
+      dateStr: byId('exc-date').value,
+      targetClasses: getCheckedClasses('exc-class-cb'),
+      dismissalTime: byId('exc-dismissal').value.trim(),
+      uniform: byId('exc-uniform').value.trim(),
+      note: byId('exc-note').value.trim(),
+      updatedAtMs: nowServerMs(),
+    };
+    const check = validateExceptionPayload(raw);
+    if (!check.ok) {
+      setFormError('admin-exception-error', check.error);
+      return;
+    }
+    try {
+      await api.upsertException(check.exception);
+      state.adminEditingExceptionId = '';
+      byId('admin-exc-edit-banner').hidden = true;
+      byId('admin-exception-form').reset();
+      setCheckedClasses('exc-class-cb', CLASS_IDS);
+      showToast('已儲存特別放學日安排。');
+      await Promise.all([refreshStaffDashboard(), refreshPublicData()]);
+      renderAdminWorkspace();
+    } catch (err) {
+      setFormError('admin-exception-error', err?.message || '儲存特別放學日失敗。');
+    }
+  });
+
+  byId('btn-toggle-logo').addEventListener('click', async () => {
+    try {
+      const current = Boolean(state.dashboard?.settings?.showLogo ?? state.settings.showLogo);
+      await api.updateSettings({ showLogo: !current });
+      await Promise.all([refreshStaffDashboard(), refreshPublicData()]);
+      renderAdminWorkspace();
+      showToast(!current ? '已開啟嶺小官方校徽。' : '已改用純文字校章。');
+    } catch (err) {
+      showToast(err?.message || '切換失敗。', true);
+    }
+  });
+
+  byId('btn-toggle-demo').addEventListener('click', async () => {
+    try {
+      const current = Boolean(state.dashboard?.settings?.showDemoBadge ?? state.settings.showDemoBadge);
+      await api.updateSettings({ showDemoBadge: !current });
+      await Promise.all([refreshStaffDashboard(), refreshPublicData()]);
+      renderAdminWorkspace();
+      showToast(!current ? '已顯示試用版標示。' : '已關閉頁頂試用版標示。');
+    } catch (err) {
+      showToast(err?.message || '切換失敗。', true);
+    }
+  });
+
+  byId('btn-print-handover').addEventListener('click', triggerPrintAdminHandover);
+
+  byId('btn-export-backup').addEventListener('click', async () => {
+    try {
+      const backup = await api.exportBackup();
+      const stamp = getHkTodayIsoDate(nowServerMs()).replace(/-/g, '');
+      downloadTextFile(`luaaps-backup-${stamp}.json`, JSON.stringify(backup, null, 2), 'application/json;charset=utf-8');
+      showToast('已下載全校零私隱備份檔案。');
+    } catch (err) {
+      showToast(err?.message || '匯出備份失敗。', true);
+    }
+  });
+
+  byId('btn-open-wipe').addEventListener('click', () => {
+    byId('admin-wipe-confirm-box').hidden = false;
     byId('admin-wipe-checkbox').checked = false;
-    byId('btn-confirm-wipe').disabled = true;
-    showToast('已清空全部通告、特別日子及回條紀錄，請聯絡 IT 刪除代管空間完成退場。');
-    renderAll();
+    byId('admin-wipe-confirm-code').value = '';
+    setFormError('admin-wipe-error', '');
+    updateWipeConfirmButton();
+  });
+
+  byId('btn-cancel-wipe').addEventListener('click', () => {
+    byId('admin-wipe-confirm-box').hidden = true;
+    byId('admin-wipe-confirm-code').value = '';
+    setFormError('admin-wipe-error', '');
+  });
+
+  byId('admin-wipe-checkbox').addEventListener('change', updateWipeConfirmButton);
+  byId('admin-wipe-confirm-code').addEventListener('input', updateWipeConfirmButton);
+
+  byId('btn-confirm-wipe').addEventListener('click', async () => {
+    setFormError('admin-wipe-error', '');
+    const confirmCode = byId('admin-wipe-confirm-code').value.trim();
+    if (!confirmCode) {
+      setFormError('admin-wipe-error', '請再次輸入現正使用的校務處管理碼。');
+      return;
+    }
+    const btn = byId('btn-confirm-wipe');
+    btn.disabled = true;
+    btn.textContent = '正在清空並核實…';
+    try {
+      const res = await api.wipeAll({ confirmCode });
+      const v = res.verification || {};
+      byId('admin-wipe-confirm-box').hidden = true;
+      byId('admin-wipe-confirm-code').value = '';
+      const postBox = byId('admin-post-wipe-notice');
+      postBox.textContent = `已完成清空並由伺服器核實歸零：剩餘通告 ${v.remainingNotices ?? 0} 份・剩餘回條 ${v.remainingReplies ?? 0} 條・剩餘特別日 ${v.remainingExceptions ?? 0} 條。請聯絡校方 IT 停用此臨時獨立代管空間並通知家長回復使用 eClass。`;
+      postBox.hidden = false;
+      await Promise.all([refreshStaffDashboard(), refreshPublicData()]);
+      renderAdminWorkspace();
+      showToast('已清空所有雲端通告、回條及特別日紀錄。');
+    } catch (err) {
+      setFormError('admin-wipe-error', err?.message || '清空失敗，請檢查管理碼後重試。');
+    } finally {
+      btn.textContent = '確認立即清空雲端紀錄';
+      updateWipeConfirmButton();
+    }
+  });
+
+  byId('btn-secret-copy').addEventListener('click', () => {
+    if (state.activeSecretCopyText) {
+      copyText(state.activeSecretCopyText, '已複製新碼。');
+    }
+  });
+  byId('btn-secret-print').addEventListener('click', triggerPrintSlips);
+  byId('btn-secret-close').addEventListener('click', closeSecretModal);
+
+  byId('btn-confirm-cancel').addEventListener('click', closeConfirmModal);
+  byId('btn-confirm-ok').addEventListener('click', async () => {
+    const fn = state.activeConfirmAction;
+    closeConfirmModal();
+    if (typeof fn === 'function') {
+      await fn();
+    }
   });
 }
 
+function populateStaticControls() {
+  buildClassCheckGrid('teacher-team-targets-grid', 'teacher-team-class-cb', true);
+  buildGradeQuickButtons('admin-grade-quick-row', 'admin-notice-class-cb');
+  buildClassCheckGrid('admin-class-check-grid', 'admin-notice-class-cb', true);
+  buildGradeQuickButtons('exc-grade-quick-row', 'exc-class-cb');
+  buildClassCheckGrid('exc-class-check-grid', 'exc-class-cb', true);
+
+  const teamSelect = byId('admin-team-scope');
+  for (const team of TEAM_SCOPES) {
+    teamSelect.appendChild(el('option', { value: team.scopeId, text: team.label }));
+  }
+
+  teacherFormCtrl.bindEvents();
+  adminFormCtrl.bindEvents();
+}
+
 async function init() {
-  const params = new URLSearchParams(window.location.search);
-  const urlView = params.get('view');
-  if (urlView === 'parent' || urlView === 'teacher' || urlView === 'admin') {
-    ui.activeView = urlView;
-  }
-  const urlClass = params.get('class')?.trim().toUpperCase();
-  if (urlClass && CLASS_IDS.includes(urlClass)) {
-    ui.selectedTeacherClass = urlClass;
-  }
+  loadParentSeatsFromStorage();
+  populateStaticControls();
+  bindStaticEvents();
 
-  const savedBound = loadBoundStudents();
-  ui.boundStudents = savedBound.list;
-  ui.activeStudentKey = savedBound.activeKey;
-
-  ui.state = await store.loadState();
-
-  const activeStudent = getActiveBoundStudent();
-  if (activeStudent && ui.state.classes?.[activeStudent.classId]?.grade) {
-    ui.selectedGrade = ui.state.classes[activeStudent.classId].grade;
+  try {
+    const [, sessRes] = await Promise.all([
+      refreshPublicData(),
+      api.getSession().catch(() => ({ ok: true, authenticated: false, session: null })),
+    ]);
+    if (sessRes && sessRes.authenticated && sessRes.session) {
+      state.session = sessRes.session;
+    }
+    await refreshParentMyReplies().catch(() => {});
+  } catch (err) {
+    showToast(err?.message || '未能連線學校系統，請稍後刷新再試。', true);
   }
 
-  const deadlineInput = byId('admin-notice-deadline');
-  if (deadlineInput) {
-    deadlineInput.value = toHkDatetimeLocalValue(Date.now() + 48 * 60 * 60 * 1000);
-  }
-  const excDateInput = byId('exc-date');
-  if (excDateInput) {
-    excDateInput.value = getNextSchoolDayIso(getHkTodayIsoDate());
+  renderHeaderChrome();
+  const savedView = loadSavedView();
+  if (state.session && savedView === state.session.role) {
+    await enterStaffWorkspace();
+    return;
   }
 
-  wireEvents();
-
-  store.subscribe((updatedState) => {
-    ui.state = updatedState;
-    renderAll();
-  });
-
-  renderAll();
+  setView('parent');
+  renderParentView();
 }
 
 init();
