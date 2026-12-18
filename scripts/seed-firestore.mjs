@@ -4,7 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { formatSeatKey } from '../dist/domain.js';
+import {
+  CLASS_IDS,
+  TEAM_SCOPES,
+  DEFAULT_REGULAR_SCHEDULE,
+  formatSeatKey,
+  getActiveSeats,
+} from '../dist/domain.js';
+import { generateSafeCode, hashAuthCode, randomHex } from '../src/worker.js';
 import { formatDemoCodesText, generateSeedBundle } from './seed-d1.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -28,6 +35,121 @@ const COLLECTION_SUFFIXES = [
   'login_attempts',
   'audit_logs',
 ];
+
+function allocateUniqueCode(length, usedSet) {
+  for (let i = 0; i < 100; i += 1) {
+    const code = generateSafeCode(length);
+    if (!usedSet.has(code)) {
+      usedSet.add(code);
+      return code;
+    }
+  }
+  throw new Error('Failed to generate unique code');
+}
+
+export async function generateCleanProductionBundle(nowMs = Date.now()) {
+  const baseMs = Math.trunc(Number(nowMs));
+  const tokenSalt = randomHex(16);
+  const grantSecret = randomHex(32);
+  const usedStaffCodes = new Set();
+  const usedSeatCodes = new Set();
+
+  const classes = CLASS_IDS.map((cid) => ({
+    classId: cid,
+    grade: Number(cid[0]),
+    maxSeat: 30,
+    skipSeats: [],
+  }));
+
+  const staffSlots = [
+    { slotId: 'ADMIN_A', role: 'admin', scope: 'OFFICE', label: '校務處 A', len: 12 },
+    { slotId: 'ADMIN_B', role: 'admin', scope: 'OFFICE', label: '校務處 B', len: 12 },
+    { slotId: 'ADMIN_PRINCIPAL', role: 'admin', scope: 'OFFICE', label: '校長備用', len: 12 },
+    ...CLASS_IDS.map((cid) => ({
+      slotId: `TEACHER_${cid}`,
+      role: 'teacher',
+      scope: cid,
+      label: `${cid} 班老師`,
+      len: 9,
+    })),
+    ...TEAM_SCOPES.map((t) => ({
+      slotId: `TEAM_${t.scopeId}`,
+      role: 'teacher',
+      scope: t.scopeId,
+      label: `${t.label}老師`,
+      len: 9,
+    })),
+  ];
+
+  const staffWithCodes = [];
+  for (const slot of staffSlots) {
+    const code = allocateUniqueCode(slot.len, usedStaffCodes);
+    const codeHash = await hashAuthCode(code, tokenSalt);
+    staffWithCodes.push({ ...slot, code, codeHash });
+  }
+
+  const seatsWithCodes = [];
+  for (const cls of classes) {
+    for (const seatNo of getActiveSeats(cls)) {
+      const seatKey = formatSeatKey(cls.classId, seatNo);
+      const code = allocateUniqueCode(6, usedSeatCodes);
+      const tokenHash = await hashAuthCode(code, tokenSalt);
+      seatsWithCodes.push({
+        seatKey,
+        classId: cls.classId,
+        seatNo,
+        code,
+        tokenHash,
+      });
+    }
+  }
+
+  const staffBySlot = Object.fromEntries(staffWithCodes.map((s) => [s.slotId, s.code]));
+  const seatByKey = Object.fromEntries(seatsWithCodes.map((s) => [s.seatKey, s.code]));
+
+  return {
+    data: {
+      baseMs,
+      minMs: 60 * 1000,
+      tokenSalt,
+      grantSecret,
+      showDemoBadge: 0,
+      regularSchedule: DEFAULT_REGULAR_SCHEDULE,
+      classes,
+      staffWithCodes,
+      seatsWithCodes,
+      notices: [],
+      exceptions: [],
+      replies: [],
+      auditDetail: `初始化正式環境（0 份模擬通告、12 班共 ${seatsWithCodes.length} 組全新手冊碼）`,
+    },
+    codes: {
+      staffSlots: staffWithCodes.map(({ slotId, role, scope, label, code }) => ({
+        slotId,
+        role,
+        scope,
+        label,
+        code,
+      })),
+      seats: seatsWithCodes.map(({ seatKey, classId, seatNo, code }) => ({
+        seatKey,
+        classId,
+        seatNo,
+        code,
+      })),
+      staffBySlot,
+      seatByKey,
+    },
+    stats: {
+      classesCount: classes.length,
+      staffCount: staffWithCodes.length,
+      seatCodesCount: seatsWithCodes.length,
+      noticesCount: 0,
+      repliesCount: 0,
+      exceptionsCount: 0,
+    },
+  };
+}
 
 function getFirebaseCliToken() {
   try {
@@ -118,6 +240,7 @@ export function buildSeedDocuments(bundleData) {
     minMs,
     tokenSalt,
     grantSecret,
+    showDemoBadge = 1,
     regularSchedule,
     classes,
     staffWithCodes,
@@ -125,6 +248,7 @@ export function buildSeedDocuments(bundleData) {
     notices,
     exceptions,
     replies,
+    auditDetail,
   } = bundleData;
 
   const docs = [];
@@ -146,7 +270,7 @@ export function buildSeedDocuments(bundleData) {
     data: {
       id: 1,
       show_logo: 1,
-      show_demo_badge: 1,
+      show_demo_badge: showDemoBadge ? 1 : 0,
       regular_schedule_json: JSON.stringify(regularSchedule),
       updated_at_ms: baseMs,
     },
@@ -260,9 +384,11 @@ export function buildSeedDocuments(bundleData) {
     id: String(auditId).padStart(16, '0'),
     data: {
       id: auditId,
-      actor_label: '校務處 A',
+      actor_label: '系統',
       action: 'system_seed',
-      detail: `初始化模擬校務通告（${notices.length} 份）、12 班名額及 ${seatsWithCodes.length} 組無名手冊家庭碼`,
+      detail:
+        auditDetail ||
+        `初始化模擬校務通告（${notices.length} 份）、12 班名額及 ${seatsWithCodes.length} 組無名手冊家庭碼`,
       created_at_ms: baseMs,
     },
   });
@@ -271,6 +397,8 @@ export function buildSeedDocuments(bundleData) {
 }
 
 async function runCli() {
+  const args = new Set(process.argv.slice(2));
+  const useDemo = args.has('--demo');
   const token = getFirebaseCliToken();
   const baseOrigin = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents`;
 
@@ -289,7 +417,7 @@ async function runCli() {
     );
   }
 
-  const bundle = await generateSeedBundle(Date.now());
+  const bundle = useDemo ? await generateSeedBundle(Date.now()) : await generateCleanProductionBundle(Date.now());
   const docs = buildSeedDocuments(bundle.data);
   const docRoot = `projects/${PROJECT_ID}/databases/(default)/documents`;
   const upsertWrites = docs.map((d) => ({
@@ -303,9 +431,9 @@ async function runCli() {
   await fs.writeFile(DEMO_CODES_PATH, formatDemoCodesText(bundle.codes), 'utf8');
 
   console.log(
-    `Seeded isolated Firestore (${PREFIX}*): ${bundle.stats.classesCount} classes, ${bundle.stats.staffCount} staff slots, ${bundle.stats.seatCodesCount} active seat codes, ${bundle.stats.noticesCount} notices, ${bundle.stats.repliesCount} sample replies.`,
+    `Initialized Firestore (${PREFIX}*, mode=${useDemo ? 'demo' : 'clean'}): ${bundle.stats.classesCount} classes, ${bundle.stats.staffCount} staff slots, ${bundle.stats.seatCodesCount} active seat codes, ${bundle.stats.noticesCount} notices, ${bundle.stats.repliesCount} replies.`,
   );
-  console.log(`Evaluation codes written ONLY to gitignored ${DEMO_CODES_PATH}`);
+  console.log(`Codes saved ONLY to gitignored ${DEMO_CODES_PATH}`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {

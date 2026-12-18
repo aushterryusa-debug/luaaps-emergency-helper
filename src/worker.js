@@ -184,16 +184,148 @@ async function readJsonBody(request) {
   }
 }
 
-function getClientIp(request) {
-  const cfIp = request.headers.get('cf-connecting-ip');
-  if (cfIp && cfIp.trim()) {
-    return cfIp.trim();
+const TRUSTED_PROXY_IPV4_CIDRS = [
+  '23.235.32.0/20',
+  '43.249.72.0/22',
+  '90.98.0.0/17',
+  '90.98.128.0/18',
+  '103.244.50.0/24',
+  '103.245.222.0/23',
+  '103.245.224.0/24',
+  '104.156.80.0/20',
+  '140.248.64.0/18',
+  '140.248.128.0/17',
+  '146.75.0.0/17',
+  '151.101.0.0/16',
+  '157.52.64.0/18',
+  '167.82.0.0/17',
+  '167.82.128.0/20',
+  '167.82.160.0/20',
+  '167.82.224.0/20',
+  '172.111.64.0/18',
+  '185.31.16.0/22',
+  '199.27.72.0/21',
+  '199.232.0.0/16',
+  '35.191.0.0/16',
+  '64.233.160.0/19',
+  '66.102.0.0/20',
+  '66.249.64.0/19',
+  '72.14.192.0/18',
+  '74.125.0.0/16',
+  '108.177.0.0/17',
+  '130.211.0.0/22',
+  '142.250.0.0/15',
+  '172.217.0.0/16',
+  '172.253.0.0/16',
+  '173.194.0.0/16',
+  '209.85.128.0/17',
+  '216.58.192.0/19',
+  '216.239.32.0/19',
+];
+
+const TRUSTED_PROXY_IPV6_CIDRS = [
+  '2a04:4e40::/32',
+  '2a04:4e42::/31',
+  '2a04:4e44::/32',
+  '2001:4860::/32',
+  '2404:6800::/32',
+  '2607:f8b0::/32',
+  '2800:3f0::/32',
+  '2a00:1450::/32',
+  '2c0f:fb50::/32',
+];
+
+function parseIpv4Uint32(raw) {
+  const parts = String(raw ?? '').trim().split('.');
+  if (parts.length !== 4) return null;
+  let acc = 0;
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+    acc = ((acc << 8) | n) >>> 0;
   }
-  const xff = request.headers.get('x-forwarded-for');
-  if (xff && xff.trim()) {
-    return xff.split(',')[0].trim();
+  return acc;
+}
+
+function parseIpv6BigInt(raw) {
+  const text = String(raw ?? '').trim().toLowerCase();
+  if (!text.includes(':')) return null;
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (halves.length === 1 && left.length !== 8) return null;
+  if (halves.length === 2 && missing < 1) return null;
+  const groups = [...left, ...Array(missing).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+  let acc = 0n;
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    acc = (acc << 16n) | BigInt(parseInt(g, 16));
   }
-  return 'local';
+  return acc;
+}
+
+const PARSED_IPV4_RANGES = TRUSTED_PROXY_IPV4_CIDRS.map((cidr) => {
+  const [ipStr, bitsStr] = cidr.split('/');
+  const bits = Number(bitsStr);
+  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+  const net = ((parseIpv4Uint32(ipStr) ?? 0) & mask) >>> 0;
+  return { net, mask };
+});
+
+const PARSED_IPV6_RANGES = TRUSTED_PROXY_IPV6_CIDRS.map((cidr) => {
+  const [ipStr, bitsStr] = cidr.split('/');
+  const shift = BigInt(128 - Number(bitsStr));
+  const net = (parseIpv6BigInt(ipStr) ?? 0n) >> shift;
+  return { net, shift };
+});
+
+export function isTrustedInfraProxyIp(rawIp) {
+  let cleaned = String(rawIp ?? '').trim().toLowerCase();
+  if (!cleaned) return false;
+  if (cleaned.startsWith('::ffff:')) {
+    cleaned = cleaned.slice(7);
+  }
+  const v4 = parseIpv4Uint32(cleaned);
+  if (v4 !== null) {
+    return PARSED_IPV4_RANGES.some((r) => ((v4 & r.mask) >>> 0) === r.net);
+  }
+  const v6 = parseIpv6BigInt(cleaned);
+  if (v6 !== null) {
+    return PARSED_IPV6_RANGES.some((r) => (v6 >> r.shift) === r.net);
+  }
+  return false;
+}
+
+export function resolveTrustedClientIp(xffHeader) {
+  if (!xffHeader || !String(xffHeader).trim()) {
+    return 'local';
+  }
+  const hops = String(xffHeader)
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (hops.length === 0) {
+    return 'local';
+  }
+  let idx = hops.length - 1;
+  while (idx > 0 && isTrustedInfraProxyIp(hops[idx])) {
+    idx -= 1;
+  }
+  return hops[idx];
+}
+
+function getClientIp(request, env) {
+  if (env?.TRUST_CF_CONNECTING_IP === true) {
+    const cfIp = request.headers.get('cf-connecting-ip');
+    if (cfIp && cfIp.trim()) {
+      return cfIp.trim();
+    }
+  }
+  return resolveTrustedClientIp(request.headers.get('x-forwarded-for'));
 }
 
 function parseCookies(cookieHeader) {
@@ -276,7 +408,7 @@ function mapSettingsRow(row) {
   const parsed = row ? safeJsonParse(row.regular_schedule_json, {}) : {};
   return {
     showLogo: row ? Boolean(row.show_logo) : true,
-    showDemoBadge: row ? Boolean(row.show_demo_badge) : true,
+    showDemoBadge: row ? Boolean(row.show_demo_badge) : false,
     regularSchedule: {
       ...DEFAULT_REGULAR_SCHEDULE,
       ...(parsed && typeof parsed === 'object' ? parsed : {}),
@@ -375,8 +507,8 @@ async function writeAuditLog(db, actorLabel, action, detail, nowMs) {
     .run();
 }
 
-async function getRateBucketKey(kind, request, tokenSalt) {
-  const ip = getClientIp(request);
+async function getRateBucketKey(kind, request, tokenSalt, env) {
+  const ip = getClientIp(request, env);
   const hash = await sha256Hex(`${tokenSalt}:ratelimit:${kind}:${ip}`);
   return `${kind}:${hash.slice(0, 32)}`;
 }
@@ -394,6 +526,9 @@ async function checkRateLock(db, bucketKey, nowMs) {
 }
 
 async function recordRateFailure(db, bucketKey, nowMs) {
+  if (typeof db.atomicRecordRateFailure === 'function') {
+    return db.atomicRecordRateFailure(bucketKey, nowMs, RATE_WINDOW_MS, RATE_MAX_FAILS, RATE_LOCK_MS);
+  }
   const row = await db.prepare('SELECT * FROM login_attempts WHERE bucket_key = ?').bind(bucketKey).first();
   let failCount = 1;
   let windowStart = nowMs;
@@ -664,7 +799,7 @@ export async function handleApiRequest(request, env) {
     if (!parsed.ok) {
       return jsonResponse({ ok: false, error: parsed.error }, parsed.status);
     }
-    const bucketKey = await getRateBucketKey('staff', request, tokenSalt);
+    const bucketKey = await getRateBucketKey('staff', request, tokenSalt, env);
     const lock = await checkRateLock(db, bucketKey, nowMs);
     if (lock) {
       return jsonResponse(
@@ -765,7 +900,7 @@ export async function handleApiRequest(request, env) {
     if (!parsed.ok) {
       return jsonResponse({ ok: false, error: parsed.error }, parsed.status);
     }
-    const bucketKey = await getRateBucketKey('parent', request, tokenSalt);
+    const bucketKey = await getRateBucketKey('parent', request, tokenSalt, env);
     const lock = await checkRateLock(db, bucketKey, nowMs);
     if (lock) {
       return jsonResponse(

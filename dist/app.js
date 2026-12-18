@@ -67,7 +67,7 @@ const state = {
   staffLastSyncMs: 0,
   settings: {
     showLogo: true,
-    showDemoBadge: true,
+    showDemoBadge: false,
     regularSchedule: { ...DEFAULT_REGULAR_SCHEDULE },
   },
   classesMap: {},
@@ -546,7 +546,7 @@ function renderHeaderChrome() {
   const logoFallback = byId('school-logo-fallback');
   const demoPill = byId('demo-badge-pill');
   const showLogo = Boolean(state.settings?.showLogo ?? true);
-  const showDemo = Boolean(state.settings?.showDemoBadge ?? true);
+  const showDemo = Boolean(state.settings?.showDemoBadge ?? false);
 
   if (showLogo && logoImg.dataset.loadFailed !== '1') {
     logoImg.hidden = false;

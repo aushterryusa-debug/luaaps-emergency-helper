@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { handleApiRequest } from '../src/worker.js';
+import { handleApiRequest, resolveTrustedClientIp } from '../src/worker.js';
 import { createFirestoreD1Adapter } from '../src/firestore-d1-adapter.js';
 import { createSqliteD1Adapter, startLocalServer } from '../scripts/serve.mjs';
 import { generateSeedBundle, seedSqliteDatabase } from '../scripts/seed-d1.mjs';
@@ -895,4 +895,49 @@ test('11. Firestore D1 adapter passes login, RBAC, atomic editCount 1->2, 325-ro
     remainingExceptions: 0,
     remainingAuditLogs: 0,
   });
+});
+
+test('12. Spoofed CF-Connecting-IP, Fastly-Client-IP, and prepended X-Forwarded-For cannot bypass 5-strike 429 lockout', async () => {
+  assert.equal(
+    resolveTrustedClientIp('1.1.1.1, 151.101.9.9, 203.0.113.88, 151.101.1.10, 66.249.84.98'),
+    '203.0.113.88',
+  );
+  assert.equal(
+    resolveTrustedClientIp('9.9.9.9, 203.0.113.88'),
+    '203.0.113.88',
+  );
+
+  const baseNowMs = Date.UTC(2026, 11, 18, 4, 0, 0);
+  const memFs = createInMemoryFirestore();
+  const bundle = await generateSeedBundle(baseNowMs);
+  for (const d of buildSeedDocuments(bundle.data)) {
+    await memFs.collection(d.col).doc(d.id).set(d.data);
+  }
+  const d1 = createFirestoreD1Adapter(memFs, { prefix: 'luaaps_bcp_' });
+  const env = { DB: d1, now: () => baseNowMs };
+
+  async function trySpoofBind(fakeCfIp, fakeXffPrefix, proxyTail) {
+    const req = new Request('https://luaaps-bcp-helper.web.app/api/parent/bind', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://luaaps-bcp-helper.web.app',
+        'CF-Connecting-IP': fakeCfIp,
+        'Fastly-Client-IP': fakeCfIp,
+        'X-Forwarded-For': `${fakeXffPrefix}, 203.0.113.88, ${proxyTail}`,
+      },
+      body: JSON.stringify({ seatCode: 'ZZZZZZ' }),
+    });
+    const res = await handleApiRequest(req, env);
+    return res.status;
+  }
+
+  const statuses = [];
+  for (let i = 1; i <= 5; i += 1) {
+    statuses.push(await trySpoofBind(`198.51.100.${i}`, `192.0.2.${i}`, '151.101.1.10, 66.249.84.98'));
+  }
+  assert.deepEqual(statuses, [401, 401, 401, 401, 429]);
+
+  const bypassAttempt = await trySpoofBind('198.51.100.250', '192.0.2.250, 151.101.99.99', '199.232.1.5, 74.125.209.38');
+  assert.equal(bypassAttempt, 429);
 });

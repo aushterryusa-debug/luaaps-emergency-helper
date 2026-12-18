@@ -14,18 +14,30 @@ const d1Adapter = createFirestoreD1Adapter(firestoreDb, { prefix: 'luaaps_bcp_' 
 export const luaapsBcpApi = onRequest(
   {
     region: 'asia-east2',
+    serviceAccount: 'luaaps-bcp-sa@elebuddy-tutor.iam.gserviceaccount.com',
     memory: '256MiB',
     maxInstances: 10,
     timeoutSeconds: 30,
   },
   async (req, res) => {
     try {
+      const forwardedHostRaw = String(req.headers['x-forwarded-host'] || '').trim();
+      const directHostRaw = String(req.headers.host || '').trim().toLowerCase();
+      if (
+        !forwardedHostRaw &&
+        (directHostRaw.endsWith('.a.run.app') || directHostRaw.endsWith('.cloudfunctions.net'))
+      ) {
+        res.status(403).setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.end(JSON.stringify({ ok: false, error: '請經由正式網址存取。' }));
+        return;
+      }
+
       const proto =
         String(req.headers['x-forwarded-proto'] || 'https')
           .split(',')[0]
           .trim() || 'https';
       const host =
-        String(req.headers['x-forwarded-host'] || req.headers.host || 'luaaps-bcp-helper.web.app')
+        (forwardedHostRaw || directHostRaw || 'luaaps-bcp-helper.web.app')
           .split(',')[0]
           .trim() || 'luaaps-bcp-helper.web.app';
       const rawPath = req.originalUrl || req.url || '/';
@@ -35,6 +47,8 @@ export const luaapsBcpApi = onRequest(
       const headers = new Headers();
       for (const [key, val] of Object.entries(req.headers)) {
         if (val === undefined) continue;
+        const lowerKey = key.toLowerCase();
+        if (lowerKey === 'cf-connecting-ip') continue;
         if (Array.isArray(val)) {
           headers.set(key, val.join(', '));
         } else {

@@ -676,10 +676,41 @@ export function createFirestoreD1Adapter(firestore, { prefix = 'luaaps_bcp_' } =
     return results;
   }
 
+  async function atomicRecordRateFailure(bucketKey, nowMs, windowMs, maxFails, lockMs) {
+    const ref = cols.attempts().doc(safeDocId(bucketKey));
+    return firestore.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const row = snap.exists ? snap.data() : null;
+      let failCount = 1;
+      let windowStart = nowMs;
+      if (row) {
+        const prevWindowStart = Number(row.window_start_ms);
+        const prevLockedUntil = Number(row.locked_until_ms);
+        if (prevLockedUntil <= nowMs && nowMs - prevWindowStart <= windowMs) {
+          failCount = Number(row.fail_count) + 1;
+          windowStart = prevWindowStart;
+        }
+      }
+      const lockedUntil = failCount >= maxFails ? nowMs + lockMs : 0;
+      tx.set(ref, {
+        bucket_key: String(bucketKey),
+        fail_count: failCount,
+        window_start_ms: windowStart,
+        locked_until_ms: lockedUntil,
+      });
+      if (lockedUntil > nowMs) {
+        const minsLeft = Math.max(1, Math.ceil((lockedUntil - nowMs) / 60000));
+        return { locked: true, minsLeft, remaining: 0 };
+      }
+      return { locked: false, minsLeft: 0, remaining: Math.max(0, maxFails - failCount) };
+    });
+  }
+
   return {
     prepare(sql) {
       return makePrepared(sql);
     },
     batch,
+    atomicRecordRateFailure,
   };
 }
