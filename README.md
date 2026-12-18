@@ -1,12 +1,12 @@
 # 嶺南大學香港同學會小學｜臨時校務與簡單回條板 (`luaaps-emergency-helper`)
 
-專為嶺南大學香港同學會小學（LUAAPS）於 eClass 停機期間設計的零個人私隱臨時校務、功課提醒與簡單回條系統。系統採用 Cloudflare Workers 配合 D1 SQLite 資料庫運行，本機開發則使用 Node.js 內置 `node:sqlite` 執行完整全端環境，與其他現有雲端產品專案完全隔離。
+專為嶺南大學香港同學會小學（LUAAPS）於 eClass 停機期間設計的零個人私隱臨時校務、功課提醒與簡單回條系統。正式線上環境採用獨立 Firebase Hosting 站點（`https://luaaps-bcp-helper.web.app`）、香港區（`asia-east2`）Cloud Functions Gen 2 後端與獨立命名空間 Firestore 資料庫；本機開發則使用 Node.js 內置 `node:sqlite` 執行完整全端環境。
 
 ## 系統架構
 
-- 前端靜態頁面（`dist/`）：零外部依賴原生 HTML、CSS 與 ES 模組，全程以 `textContent` 安全建立介面，不含任何明文密碼、班碼或學生手冊碼。
-- 後端 API（`src/worker.js`）：單一 Cloudflare Worker 同時託管靜態檔案與 `/api/*` 介面，所有密碼雜湊、權限驗證、伺服器截止時間鎖定、防撞碼限速、原子化回條更新與復常清空核實皆由伺服器執行。
-- 資料庫（`migrations/0001_init.sql`）：零個人資料 SQLite 結構（僅存班別尾號、退學空號、加密雜湊憑證、通告、回條選項與操作紀錄，絕不儲存學生姓名、電話或電郵）。
+- 前端靜態頁面（`dist/`）：零外部依賴原生 HTML、CSS 與 ES 模組，全程以 `textContent` 安全建立介面，不含任何明文密碼、班碼、學生手冊碼或底層專案識別字串。
+- 後端 API（`src/worker.js`、`functions/index.mjs`、`src/firestore-d1-adapter.js`）：所有 `/api/*` 請求由同源轉發至香港區後端執行，密碼雜湊、權限驗證、伺服器截止時間鎖定、防撞碼限速、原子化回條更新與復常清空核實皆由伺服器處理；前端瀏覽器直連 Firestore 權限於 `firestore.rules` 一律封鎖（`allow read, write: if false`）。
+- 資料庫（Firestore `luaaps_bcp_*` 獨立集合／本機 `migrations/0001_init.sql`）：零個人資料結構（僅存班別尾號、退學空號、加密雜湊憑證、通告、回條選項與操作紀錄，絕不儲存學生姓名、電話或電郵）。
 - 共用領域模組（`dist/domain.js`）：前後端共用同一份純領域規則（學校官網連結白名單檢查、外部網址攔截、通告編輯選項鎖定、12 班完成度矩陣、零姓名催交句與乾淨 UTF-8 BOM 試算表匯出）。
 
 ## 常用指令
@@ -23,11 +23,11 @@ npm test
 # 3. 寫入本機示範資料並將測試碼輸出至本機忽略檔案 DEMO-CODES.local.txt
 npm run seed:local
 
-# 4. 部署至獨立 Cloudflare Workers 與 D1（須先完成 wrangler login 或設定 CLOUDFLARE_API_TOKEN）
-npm run deploy:cf
+# 4. 部署至獨立 Firebase Hosting 站點與香港區 Cloud Functions
+npm run deploy:firebase
 
-# 或直接部署已設定 D1 的 Worker
-npm run deploy
+# 5. 初始化線上獨立 Firestore 示範資料並將評估碼寫入本機忽略檔案 DEMO-CODES.local.txt
+npm run seed:firebase
 ```
 
 ## 三個核心畫面
@@ -58,17 +58,23 @@ luaaps-emergency-helper/
 │   ├── domain.js                # 前後端共用純領域規則與試算表匯出
 │   ├── api-client.js            # 輕量後端 API 呼叫封裝
 │   └── assets/                  # 官方嶺小校徽 SVG 與網站圖示
+├── functions/
+│   ├── index.mjs                # 香港區 Cloud Functions Gen 2 後端入口
+│   └── package.json             # 後端執行環境依賴
 ├── migrations/
-│   └── 0001_init.sql            # 零個資 SQLite / D1 資料表結構
+│   └── 0001_init.sql            # 零個資 SQLite 資料表結構
 ├── src/
-│   └── worker.js                # Cloudflare Workers 後端 API 與安全標頭
+│   ├── worker.js                # 核心後端 API、權限檢查與安全標頭
+│   └── firestore-d1-adapter.js  # Firestore 獨立命名空間轉接層
 ├── scripts/
 │   ├── serve.mjs                # 本機 node:sqlite 全端開發伺服器
-│   ├── seed-d1.mjs              # 本機及雲端 D1 初始化與示範資料工具
-│   └── deploy-cloudflare.mjs    # Cloudflare D1 建立、遷移與部署腳本
+│   ├── sync-functions.mjs       # 部署前自動同步共用核心模組至 functions/
+│   ├── seed-firestore.mjs       # 線上獨立 Firestore 種子資料初始化工具
+│   └── seed-d1.mjs              # 本機 SQLite 初始化與示範資料工具
 ├── tests/
 │   ├── domain.test.js           # 純領域規則單元測試
-│   └── api.test.js              # 真實 Worker 與 SQLite 整合測試
-├── wrangler.toml                # Cloudflare Workers 與 D1 設定
-└── package.json                 # 專案指令與 wrangler 開發依賴
+│   └── api.test.js              # 真實 SQLite 及 Firestore 轉接層整合測試
+├── firestore.rules              # 封鎖前端直連之獨立安全規則
+├── firebase.json                # 獨立站點與獨立 Functions Codebase 部署設定
+└── package.json                 # 專案測試與部署指令
 ```

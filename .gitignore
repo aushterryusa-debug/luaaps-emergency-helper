@@ -1,4 +1,8 @@
 node_modules/
+functions/node_modules/
+functions/_bundle/
+.firebase/
+firebase-debug*.log
 DEMO-CODES.local.txt
 *.sqlite
 *.sqlite*

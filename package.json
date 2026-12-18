@@ -3,12 +3,15 @@
   "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "LUAAPS eClass outage emergency notice board and zero-PII class tally helper (Cloudflare Workers + D1)",
+  "description": "LUAAPS eClass outage emergency notice board and zero-PII class tally helper (Firebase Hosting + Cloud Functions + Firestore)",
   "scripts": {
     "start": "node scripts/serve.mjs",
     "test": "node --test tests/*.test.js",
-    "deploy": "npx wrangler deploy",
+    "sync:functions": "node scripts/sync-functions.mjs",
+    "deploy": "npx firebase-tools deploy --project elebuddy-tutor --only firestore:rules,functions:luaaps-bcp,hosting:luaaps-bcp",
+    "deploy:firebase": "npx firebase-tools deploy --project elebuddy-tutor --only firestore:rules,functions:luaaps-bcp,hosting:luaaps-bcp",
     "deploy:cf": "node scripts/deploy-cloudflare.mjs",
+    "seed:firebase": "node scripts/seed-firestore.mjs",
     "seed:local": "node scripts/seed-d1.mjs --local",
     "seed:remote": "node scripts/seed-d1.mjs --remote"
   },

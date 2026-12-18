@@ -1,0 +1,14 @@
+{
+  "projects": {
+    "default": "elebuddy-tutor"
+  },
+  "targets": {
+    "elebuddy-tutor": {
+      "hosting": {
+        "luaaps-bcp": [
+          "luaaps-bcp-helper"
+        ]
+      }
+    }
+  }
+}

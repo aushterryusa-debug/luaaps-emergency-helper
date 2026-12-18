@@ -30,8 +30,8 @@ const RATE_LOCK_MS = 15 * 60 * 1000;
 const RATE_MAX_FAILS = 5;
 const TEACHER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const ADMIN_TTL_MS = 12 * 60 * 60 * 1000;
-const COOKIE_HTTPS_NAME = '__Host-lingsiu_sess';
-const COOKIE_HTTP_NAME = 'lingsiu_sess';
+const COOKIE_HTTPS_NAME = '__session';
+const COOKIE_HTTP_NAME = '__session';
 
 const encoder = new TextEncoder();
 
@@ -121,6 +121,7 @@ function jsonResponse(payload, status = 200, extraHeaders = {}) {
     ...SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    Vary: 'Cookie, Origin',
     ...extraHeaders,
   });
   return new Response(JSON.stringify(payload), { status, headers });

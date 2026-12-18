@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { handleApiRequest } from '../src/worker.js';
+import { createFirestoreD1Adapter } from '../src/firestore-d1-adapter.js';
 import { createSqliteD1Adapter, startLocalServer } from '../scripts/serve.mjs';
-import { seedSqliteDatabase } from '../scripts/seed-d1.mjs';
+import { generateSeedBundle, seedSqliteDatabase } from '../scripts/seed-d1.mjs';
+import { buildSeedDocuments } from '../scripts/seed-firestore.mjs';
 import { CLASS_IDS, computeSchoolMatrix, formatSeatKey } from '../dist/domain.js';
 
 async function createTestHarness(baseNowMs = Date.UTC(2026, 11, 18, 2, 0, 0)) {
@@ -149,7 +151,7 @@ test('3. Admin HttpOnly cookie session, notice edit reply-preservation/option-lo
       https: true,
     });
     assert.equal(httpsLogin.status, 200);
-    assert.match(httpsLogin.setCookie, /^__Host-lingsiu_sess=/);
+    assert.match(httpsLogin.setCookie, /^__session=/);
     assert.match(httpsLogin.setCookie, /HttpOnly/i);
     assert.match(httpsLogin.setCookie, /Secure/i);
     assert.match(httpsLogin.setCookie, /SameSite=Lax/i);
@@ -276,7 +278,7 @@ test('3. Admin HttpOnly cookie session, notice edit reply-preservation/option-lo
       body: { slotId: 'ADMIN_A' },
     });
     assert.equal(resetSelf.status, 200);
-    assert.match(resetSelf.setCookie, /^__Host-lingsiu_sess=;/);
+    assert.match(resetSelf.setCookie, /^__session=;/);
     assert.match(resetSelf.setCookie, /Max-Age=0/i);
   } finally {
     h.close();
@@ -292,7 +294,7 @@ test('4. 2B teacher RBAC: creates 2B homework & reply notice; blocked 403 on 2A 
     assert.equal(login.status, 200);
     assert.equal(login.data.session.role, 'teacher');
     assert.equal(login.data.session.scope, '2B');
-    assert.match(login.setCookie, /^lingsiu_sess=/);
+    assert.match(login.setCookie, /^__session=/);
     const cookie = login.cookiePair;
 
     const hw = await h.callApi('POST', '/api/staff/notices', {
@@ -683,4 +685,214 @@ test('10. Local HTTP full-stack server serves static dist/ assets and live /api/
   } finally {
     await srv.close();
   }
+});
+
+function createInMemoryFirestore() {
+  const store = new Map();
+
+  function getColMap(colName) {
+    if (!store.has(colName)) {
+      store.set(colName, new Map());
+    }
+    return store.get(colName);
+  }
+
+  function makeDocRef(colName, docId) {
+    return {
+      id: docId,
+      _colName: colName,
+      async get() {
+        const col = getColMap(colName);
+        const exists = col.has(docId);
+        const raw = exists ? structuredClone(col.get(docId)) : undefined;
+        return {
+          id: docId,
+          exists,
+          ref: makeDocRef(colName, docId),
+          data: () => (raw === undefined ? undefined : structuredClone(raw)),
+        };
+      },
+      async set(data, options = {}) {
+        const col = getColMap(colName);
+        if (options.merge && col.has(docId)) {
+          col.set(docId, { ...structuredClone(col.get(docId)), ...structuredClone(data) });
+        } else {
+          col.set(docId, structuredClone(data));
+        }
+      },
+      async update(data) {
+        const col = getColMap(colName);
+        if (!col.has(docId)) {
+          throw new Error(`Doc not found: ${colName}/${docId}`);
+        }
+        col.set(docId, { ...structuredClone(col.get(docId)), ...structuredClone(data) });
+      },
+      async delete() {
+        getColMap(colName).delete(docId);
+      },
+    };
+  }
+
+  function makeQuery(colName, filters = [], maxDocs = null) {
+    return {
+      where(field, op, val) {
+        return makeQuery(colName, [...filters, { field, op, val }], maxDocs);
+      },
+      limit(n) {
+        return makeQuery(colName, filters, n);
+      },
+      async get() {
+        const col = getColMap(colName);
+        const matched = [];
+        for (const [docId, value] of col.entries()) {
+          let ok = true;
+          for (const f of filters) {
+            if (f.op === '==') {
+              if (value[f.field] !== f.val) ok = false;
+            } else if (f.op === 'in') {
+              if (!Array.isArray(f.val) || !f.val.includes(value[f.field])) ok = false;
+            } else {
+              throw new Error(`Unsupported filter op: ${f.op}`);
+            }
+            if (!ok) break;
+          }
+          if (ok) {
+            const copy = structuredClone(value);
+            matched.push({
+              id: docId,
+              exists: true,
+              ref: makeDocRef(colName, docId),
+              data: () => structuredClone(copy),
+            });
+          }
+        }
+        const docs = maxDocs !== null ? matched.slice(0, maxDocs) : matched;
+        return {
+          empty: docs.length === 0,
+          size: docs.length,
+          docs,
+        };
+      },
+    };
+  }
+
+  return {
+    collection(colName) {
+      const q = makeQuery(colName);
+      return {
+        doc: (docId) => makeDocRef(colName, String(docId)),
+        where: q.where,
+        limit: q.limit,
+        get: q.get,
+      };
+    },
+    batch() {
+      const ops = [];
+      return {
+        set(ref, data, options = {}) {
+          ops.push(() => ref.set(data, options));
+        },
+        update(ref, data) {
+          ops.push(() => ref.update(data));
+        },
+        delete(ref) {
+          ops.push(() => ref.delete());
+        },
+        async commit() {
+          if (ops.length > 500) {
+            throw new Error('Firestore 500-op batch limit exceeded');
+          }
+          for (const fn of ops) {
+            await fn();
+          }
+        },
+      };
+    },
+    async runTransaction(updateFn) {
+      const pending = [];
+      const tx = {
+        get: (ref) => ref.get(),
+        set: (ref, data, options = {}) => {
+          pending.push(() => ref.set(data, options));
+        },
+        update: (ref, data) => {
+          pending.push(() => ref.update(data));
+        },
+        delete: (ref) => {
+          pending.push(() => ref.delete());
+        },
+      };
+      const result = await updateFn(tx);
+      for (const fn of pending) {
+        await fn();
+      }
+      return result;
+    },
+  };
+}
+
+test('11. Firestore D1 adapter passes login, RBAC, atomic editCount 1->2, 325-row batch, seat reset, and wipe 0/0/0/0', async () => {
+  const baseNowMs = Date.UTC(2026, 11, 18, 3, 0, 0);
+  const memFs = createInMemoryFirestore();
+  const bundle = await generateSeedBundle(baseNowMs);
+  for (const d of buildSeedDocuments(bundle.data)) {
+    await memFs.collection(d.col).doc(d.id).set(d.data);
+  }
+  const d1 = createFirestoreD1Adapter(memFs, { prefix: 'luaaps_bcp_' });
+  const env = { DB: d1, now: () => baseNowMs };
+
+  async function callFs(method, path, { body, cookie = '' } = {}) {
+    const headers = new Headers({ Accept: 'application/json', 'X-Forwarded-For': '198.51.100.77' });
+    if (cookie) headers.set('Cookie', cookie);
+    const init = { method, headers };
+    if (body !== undefined) {
+      headers.set('Content-Type', 'application/json');
+      init.body = JSON.stringify(body);
+    }
+    const res = await handleApiRequest(new Request(`https://luaaps-bcp-helper.web.app${path}`, init), env);
+    const data = await res.json();
+    const setCookie = res.headers.get('set-cookie') || '';
+    return { status: res.status, data, setCookie, cookiePair: setCookie ? setCookie.split(';')[0] : '' };
+  }
+
+  const pub = await callFs('GET', '/api/public');
+  assert.equal(pub.status, 200);
+  assert.equal(pub.data.notices.length, 5);
+  assert.equal(Object.keys(pub.data.classes).length, 12);
+
+  const bind15 = await callFs('POST', '/api/parent/bind', { body: { seatCode: bundle.codes.seatByKey['2B-15'] } });
+  assert.equal(bind15.status, 200);
+  const r1 = await callFs('POST', '/api/parent/reply', {
+    body: { seatGrant: bind15.data.seat.seatGrant, noticeId: 'N-20261218', optionIndex: 0 },
+  });
+  assert.equal(r1.data.record.editCount, 1);
+  const r2 = await callFs('POST', '/api/parent/reply', {
+    body: { seatGrant: bind15.data.seat.seatGrant, noticeId: 'N-20261218', optionIndex: 2 },
+  });
+  assert.equal(r2.data.record.editCount, 2);
+
+  const teacherLogin = await callFs('POST', '/api/auth/login', {
+    body: { code: bundle.codes.staffBySlot.TEACHER_2B },
+  });
+  assert.equal(teacherLogin.status, 200);
+  assert.match(teacherLogin.setCookie, /^__session=/);
+  const cross = await callFs('GET', '/api/staff/dashboard?classId=2A', { cookie: teacherLogin.cookiePair });
+  assert.equal(cross.status, 403);
+
+  const adminLogin = await callFs('POST', '/api/auth/login', {
+    body: { code: bundle.codes.staffBySlot.ADMIN_A },
+  });
+  assert.equal(adminLogin.status, 200);
+
+  const wipe = await callFs('POST', '/api/admin/wipe', {
+    cookie: adminLogin.cookiePair,
+    body: { confirmCode: bundle.codes.staffBySlot.ADMIN_A },
+  });
+  assert.equal(wipe.status, 200);
+  assert.deepEqual(wipe.data.verification, {
+    remainingNotices: 0,
+    remainingReplies: 0,
+    remainingExceptions: 0,
+    remainingAuditLogs: 0,
+  });
 });

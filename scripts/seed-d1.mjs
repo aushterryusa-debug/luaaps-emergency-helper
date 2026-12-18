@@ -302,6 +302,19 @@ export async function generateSeedBundle(nowMs = Date.now()) {
 
   return {
     sql: `${lines.join('\n')}\n`,
+    data: {
+      baseMs,
+      minMs,
+      tokenSalt,
+      grantSecret,
+      regularSchedule: DEFAULT_REGULAR_SCHEDULE,
+      classes: SEED_CLASSES,
+      staffWithCodes,
+      seatsWithCodes,
+      notices,
+      exceptions,
+      replies,
+    },
     codes: {
       staffSlots: staffWithCodes.map(({ slotId, role, scope, label, code }) => ({
         slotId,
